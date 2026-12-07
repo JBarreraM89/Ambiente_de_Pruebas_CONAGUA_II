@@ -20,27 +20,32 @@ Características Periciales:
 ===============================================================================
 """
 
-import time
 import streamlit as st
 import pandas as pd
 import numpy as np
-import plotly.graph_objects as go
-import plotly.express as px
-import base64
-import json
 import math
 import html
-import io
-import streamlit.components.v1 as components
-from shapely.geometry import Point, Polygon, mapping
+from shapely.geometry import Point, mapping
 import geopandas as gpd
 
 
 from utils.styles import inyectar_css_oficial, banner_institucional
 from core.data_loader import (
-    cargar_catalogo, cargar_datos_maestros, normalizar_clave
+    cargar_catalogo, normalizar_clave, obtener_datos_maestros_compartidos
 )
 from core.pmtiles_server import obtener_url_pmtiles
+from core.maplibre_builder import (
+    MAPLIBRE_HEAD_ASSETS,
+    MAPLIBRE_BASE_CSS,
+    MAPLIBRE_JS_ESCAPE,
+    MAPLIBRE_PMTILES_RESOLVER_JS,
+    MAPLIBRE_FULLSCREEN_CTRL_JS,
+    MAPLIBRE_9_BASEMAPS_SOURCES_JS,
+    MAPLIBRE_9_BASEMAPS_LAYERS_JS,
+    MAPLIBRE_9_BASEMAPS_IDS_JS,
+    dumps_seguro,
+    renderizar_html_iframe,
+)
 from core.hidrogeoquimica import (
     parse_concatenated_csv,
     generar_plantilla_excel_hidroquimica, mapear_dataframe_hidroquimico,
@@ -62,7 +67,6 @@ from core.hidro_d3_diagrams import (
 # =============================================================================
 # 🎨 1. CONFIGURACIÓN Y ESTILOS
 # =============================================================================
-st.set_page_config(layout="wide", page_title="Hidrogeoquímica y Calidad", page_icon="🧪")
 inyectar_css_oficial()
 banner_institucional()
 
@@ -119,15 +123,6 @@ a.btn-export-pericial:hover {
 }
 </style>
 """, unsafe_allow_html=True)
-
-def generar_enlace_descarga(data, filename, mime, label, icon="📥"):
-    """Genera un botón de descarga en Base64 estilizado con Cero-Rerun."""
-    b64 = base64.b64encode(data).decode()
-    return f"""
-    <a href="data:{mime};base64,{b64}" download="{filename}" class="btn-export-pericial">
-       <span>{icon}</span> <span>{label}</span>
-    </a>
-    """
 
 # =============================================================================
 # 📂 2. MUESTRAS DE DEMOSTRACIÓN GENÉRICAS
@@ -294,7 +289,7 @@ def obtener_muestras_demostracion():
             'CO3_mg_L': 0.0,
             'Cl_mg_L': 125.0,
             'SO4_mg_L': 220.0,
-            'NO3_mg_L': 14.2,  # Excede nitratos
+            'NO3_mg_L': 52.0,  # Excede nitratos (LMP 45.0 mg/L)
             'F_mg_L': 1.65,   # Excede fluoruros
             'As_mg_L': 0.015,  # Excede arsénico
             'Pb_mg_L': 0.008,
@@ -369,7 +364,7 @@ def auto_identificar_acuifero_hidro(df_mapeado, df_cat):
         return None
 
     try:
-        gdf_maestro = cargar_datos_maestros()
+        gdf_maestro = obtener_datos_maestros_compartidos()
         if gdf_maestro is None or gdf_maestro.empty:
             return None
         if gdf_maestro.crs is None:
@@ -430,6 +425,10 @@ def _registrar_dataset_hidro(df_nuevo, es_demo, df_cat, archivo_sig=None, bump_u
     st.session_state.pop(f"sel_ac_hidro_{_old_ac_ver}", None)
     st.session_state["hidro_sel_ac_ver"] = _old_ac_ver + 1
 
+    if df_nuevo is not None and len(df_nuevo) > 10000:
+        st.warning("⚠️ El archivo supera 10,000 muestras; se procesarán únicamente las primeras 10,000 filas.")
+        df_nuevo = df_nuevo.head(10000).copy()
+
     st.session_state["df_hidro_raw"] = df_nuevo
     st.session_state["es_demostracion_hidro"] = bool(es_demo)
     st.session_state["hidro_ultimo_archivo_sig"] = archivo_sig
@@ -438,6 +437,27 @@ def _registrar_dataset_hidro(df_nuevo, es_demo, df_cat, archivo_sig=None, bump_u
 
     df_norm_tmp = mapear_dataframe_hidroquimico(df_nuevo) if df_nuevo is not None and not df_nuevo.empty else pd.DataFrame()
     det = auto_identificar_acuifero_hidro(df_norm_tmp, df_cat)
+    if not det and not df_norm_tmp.empty and "_utm_sin_zona_explicita" in df_norm_tmp.columns and bool(df_norm_tmp["_utm_sin_zona_explicita"].iloc[0]):
+        try:
+            from pyproj import Transformer
+            tr_wgs_14 = Transformer.from_crs("EPSG:4326", "EPSG:32614", always_xy=True)
+            lat_s = pd.to_numeric(df_norm_tmp.get("Latitud"), errors="coerce")
+            lon_s = pd.to_numeric(df_norm_tmp.get("Longitud"), errors="coerce")
+            valid_ll = lat_s.notna() & lon_s.notna()
+            if valid_ll.any():
+                utm_x, utm_y = tr_wgs_14.transform(lon_s[valid_ll].to_numpy(dtype=float), lat_s[valid_ll].to_numpy(dtype=float))
+                for z_cand in (12, 13, 15, 11, 16):
+                    tr_cand = Transformer.from_crs(f"EPSG:{32600 + z_cand}", "EPSG:4326", always_xy=True)
+                    lon_c, lat_c = tr_cand.transform(utm_x, utm_y)
+                    df_cand = df_norm_tmp.copy()
+                    df_cand.loc[valid_ll, "Longitud"] = lon_c
+                    df_cand.loc[valid_ll, "Latitud"] = lat_c
+                    det_z = auto_identificar_acuifero_hidro(df_cand, df_cat)
+                    if det_z:
+                        det = det_z
+                        break
+        except Exception:
+            pass
     if det:
         st.session_state["_hidro_pending_edo_ac"] = (det["estado"], det["nombre"])
         st.session_state["hidro_acuifero_auto_msg"] = f"📍 Acuífero autodetectado: **{det['clave']} - {det['nombre']}** ({det['estado']})."
@@ -514,6 +534,8 @@ with st.sidebar:
         sig_subido = (getattr(archivo_subido, "file_id", None), archivo_subido.name, getattr(archivo_subido, "size", None))
         if sig_subido != st.session_state.get("hidro_ultimo_archivo_sig"):
             try:
+                if (getattr(archivo_subido, "size", 0) or 0) > 30 * 1024 * 1024:
+                    raise ValueError("El archivo excede el límite permitido de 30 MB.")
                 if archivo_subido.name.lower().endswith(('.xlsx', '.xls')):
                     df_cargado = pd.read_excel(archivo_subido)
                 else:
@@ -523,9 +545,14 @@ with st.sidebar:
                         contenido_raw = archivo_subido.getvalue().decode('latin1', errors='replace')
                     df_cargado = parse_concatenated_csv(contenido_raw)
 
+                if len(df_cargado) > 25000:
+                    st.warning("⚠️ El archivo excede 25,000 filas; se procesarán las primeras 25,000.")
+                    df_cargado = df_cargado.head(25000).copy()
                 if not df_cargado.empty:
                     _registrar_dataset_hidro(df_cargado, es_demo=False, df_cat=df_cat, archivo_sig=sig_subido, bump_uploader=False)
                     st.rerun()
+                else:
+                    st.warning("⚠️ El archivo cargado no contiene filas de datos.")
             except Exception as e_carga:
                 st.error(f"Error al leer el archivo: {e_carga}")
         elif not st.session_state.get("df_hidro_raw", pd.DataFrame()).empty:
@@ -533,20 +560,22 @@ with st.sidebar:
 
     # Descarga de Plantilla Oficial
     st.markdown("<div style='margin-top:10px;'></div>", unsafe_allow_html=True)
-    bytes_plantilla = generar_plantilla_excel_hidroquimica()
-    btn_plantilla = generar_enlace_descarga(
-        bytes_plantilla, "Plantilla_Oficial_Laboratorio_Hidroquimica.xlsx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "Descargar Plantilla Excel (.xlsx)",
-        icon="📋"
+    st.download_button(
+        label="📋 Descargar Plantilla Excel (.xlsx)",
+        data=generar_plantilla_excel_hidroquimica,
+        file_name="Plantilla_Oficial_Laboratorio_Hidroquimica.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        width="stretch",
+        on_click="ignore",
+        key="dl_plantilla_hidro_xlsx",
     )
-    st.markdown(btn_plantilla, unsafe_allow_html=True)
 
     col_btn1, col_btn2 = st.columns([1, 1])
     with col_btn1:
-        st.button("🧪 Cargar Demo", key="btn_demo_hidro", use_container_width=True, on_click=_cb_cargar_demo_hidro, help="Carga datos de demostración oficiales")
+        st.button("🧪 Cargar Demo", key="btn_demo_hidro", width="stretch", on_click=_cb_cargar_demo_hidro, help="Carga datos de demostración oficiales")
     with col_btn2:
-        st.button("🗑️ Limpiar", key="btn_clean_hidro", use_container_width=True, on_click=_cb_limpiar_todo_hidro, help="Limpia toda el área de trabajo (muestras, archivo subido, filtros y acuífero)")
+        st.button("🗑️ Limpiar", key="btn_clean_hidro", width="stretch", on_click=_cb_limpiar_todo_hidro, help="Limpia toda el área de trabajo (muestras, archivo subido, filtros y acuífero)")
 
     st.markdown("<div style='margin-top:14px;'></div>", unsafe_allow_html=True)
     st.markdown("<p style='font-size:11.5px; font-weight:700; color:#691C32; margin-bottom:2px;'>⚙️ CONFIGURACIÓN ANALÍTICA</p>", unsafe_allow_html=True)
@@ -567,26 +596,50 @@ with st.sidebar:
         help="Si el archivo no contiene mediciones de laboratorio de Conductividad Eléctrica (CE) o Sólidos Disueltos Totales (SDT), calcula sus aproximaciones teóricas por balance iónico canónico según USGS (Hem, 1985) y Standard Methods 1030 E para permitir proyectar Wilcox, Riverside y Gibbs."
     )
 
+    zona_utm_ui = st.selectbox(
+        "🌐 Zona UTM (si archivo trae coords métricas):",
+        [
+            "Automático (Acuífero / Columna)",
+            "11N (Baja California)",
+            "12N (Sonora / BCS / Chihuahua O.)",
+            "13N (Chihuahua / Durango / Jalisco)",
+            "14N (Centro / Altiplano / Noreste)",
+            "15N (Golfo / Oaxaca / Chiapas O.)",
+            "16N (Península de Yucatán / Q. Roo)",
+        ],
+        index=0,
+        key="sel_zona_utm_hidro",
+        help="Solo aplica cuando Latitud/Longitud están en coordenadas UTM métricas (X: 100k-900k, Y: 1.5M-3.7M) y el archivo no incluye columna 'Zona_UTM'.",
+    )
+
 # =============================================================================
 # 🚀 5. MOTOR DE PROCESAMIENTO
 # =============================================================================
+@st.cache_data(show_spinner=False, max_entries=4, ttl=1800)
+def _ejecutar_pipeline_hidro_cache(df_crudo_in: pd.DataFrame, unidad_forzada_in, estimar_ce_sdt_in: bool, zona_utm_def_in):
+    """Cachea mapeo, balance iónico y auditoría NOM-127 para evitar recálculos por clic de UI."""
+    df_norm = mapear_dataframe_hidroquimico(df_crudo_in, zona_utm_default=zona_utm_def_in)
+    df_proc = procesar_muestras_hidroquimicas(df_norm, unidad_forzada=unidad_forzada_in, estimar_ce_sdt=estimar_ce_sdt_in)
+    res_nom127, df_aud = auditar_norma_127(df_proc)
+    return df_norm, df_proc, res_nom127, df_aud
+
+
 df_crudo = st.session_state.get("df_hidro_raw", pd.DataFrame())
-df_normalizado = mapear_dataframe_hidroquimico(df_crudo) if not df_crudo.empty else pd.DataFrame()
-df_procesado = procesar_muestras_hidroquimicas(df_normalizado, unidad_forzada=unidad_forzada_sel, estimar_ce_sdt=estimar_ce_sdt) if not df_normalizado.empty else pd.DataFrame()
-resumen_nom127, df_auditoria = auditar_norma_127(df_procesado) if not df_procesado.empty else ({}, pd.DataFrame())
 
 # Obtener polígono oficial del acuífero (robusto, serialización limpia vía mapping sin Timestamp)
 poligono_geojson = None
 bounds_poligono = None
+zona_utm_acuifero = None
 try:
     if clave_sel:
-        gdf_ac = cargar_datos_maestros()
+        gdf_ac = obtener_datos_maestros_compartidos()
         if gdf_ac is not None and not gdf_ac.empty:
-            cve_str = str(clave_sel).strip().zfill(4)
+            cve_str = normalizar_clave(clave_sel)
             col_cve = next((c for c in ['CLV_ACUI', 'CLAVE_SIGM', 'CLAVE'] if c in gdf_ac.columns), gdf_ac.columns[0])
-            sub_geom = gdf_ac[gdf_ac[col_cve].astype(str).str.zfill(4) == cve_str]
+            sub_geom = gdf_ac[gdf_ac[col_cve].apply(normalizar_clave) == cve_str]
             if not sub_geom.empty:
-                geom_dict = mapping(sub_geom.iloc[0].geometry)
+                geom_sel_obj = sub_geom.iloc[0].geometry
+                geom_dict = mapping(geom_sel_obj)
                 nom_ac_pol = str(sub_geom.iloc[0].get('NOM_ACUI', nombre_sel or 'Acuífero Oficial'))
                 poligono_geojson = {
                     "type": "Feature",
@@ -594,9 +647,33 @@ try:
                     "properties": {"nombre": nom_ac_pol, "clave": cve_str}
                 }
                 bounds_poligono = sub_geom.total_bounds.tolist()
+                if geom_sel_obj is not None and not geom_sel_obj.is_empty:
+                    zona_utm_acuifero = int((float(geom_sel_obj.centroid.x) + 180.0) / 6.0) + 1
 except Exception:
     poligono_geojson = None
     bounds_poligono = None
+    zona_utm_acuifero = None
+
+zona_utm_sel = None
+if zona_utm_ui != "Automático (Acuífero / Columna)":
+    zona_utm_sel = int(zona_utm_ui.split("N", 1)[0])
+elif zona_utm_acuifero is not None:
+    zona_utm_sel = zona_utm_acuifero
+
+if not df_crudo.empty:
+    df_normalizado, df_procesado, resumen_nom127, df_auditoria = _ejecutar_pipeline_hidro_cache(
+        df_crudo, unidad_forzada_sel, estimar_ce_sdt, zona_utm_sel
+    )
+    if (
+        "_utm_sin_zona_explicita" in df_normalizado.columns
+        and bool(df_normalizado["_utm_sin_zona_explicita"].any())
+    ):
+        st.warning(
+            "⚠️ Se detectaron coordenadas UTM métricas sin columna 'Zona_UTM' ni acuífero seleccionado; se aplicó Zona 14N temporalmente. Selecciona la zona UTM real en la barra lateral o elige el acuífero.",
+            icon="🌐",
+        )
+else:
+    df_normalizado, df_procesado, resumen_nom127, df_auditoria = pd.DataFrame(), pd.DataFrame(), {}, pd.DataFrame()
 
 # =============================================================================
 # 🏢 6. ENCABEZADO Y TARJETAS KPI
@@ -643,6 +720,8 @@ if df_procesado.empty:
             sig_hero = (getattr(archivo_main, "file_id", None), archivo_main.name, getattr(archivo_main, "size", None))
             if sig_hero != st.session_state.get("hidro_ultimo_archivo_sig"):
                 try:
+                    if (getattr(archivo_main, "size", 0) or 0) > 30 * 1024 * 1024:
+                        raise ValueError("El archivo excede el límite permitido de 30 MB.")
                     if archivo_main.name.lower().endswith(('.xlsx', '.xls')):
                         df_cargado_hero = pd.read_excel(archivo_main)
                     else:
@@ -651,17 +730,31 @@ if df_procesado.empty:
                         except Exception:
                             raw_c = archivo_main.getvalue().decode('latin1', errors='replace')
                         df_cargado_hero = parse_concatenated_csv(raw_c)
+                    if len(df_cargado_hero) > 25000:
+                        st.warning("⚠️ El archivo excede 25,000 filas; se procesarán las primeras 25,000.")
+                        df_cargado_hero = df_cargado_hero.head(25000).copy()
                     if not df_cargado_hero.empty:
                         _registrar_dataset_hidro(df_cargado_hero, es_demo=False, df_cat=df_cat, archivo_sig=sig_hero, bump_uploader=False)
                         st.rerun()
+                    else:
+                        st.warning("⚠️ El archivo cargado no contiene filas de datos.")
                 except Exception as e_hero:
                     st.error(f"Error al leer archivo: {e_hero}")
 
     col_h_b1, col_h_b2 = st.columns([1, 1])
     with col_h_b1:
-        st.markdown(btn_plantilla, unsafe_allow_html=True)
+        st.download_button(
+            label="📋 Descargar Plantilla Excel (.xlsx)",
+            data=generar_plantilla_excel_hidroquimica,
+            file_name="Plantilla_Oficial_Laboratorio_Hidroquimica.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            width="stretch",
+            on_click="ignore",
+            key="dl_hero_plantilla_hidro_xlsx",
+        )
     with col_h_b2:
-        st.button("🧪 Cargar Muestras Demo Oficiales", key="btn_hero_demo", use_container_width=True, on_click=_cb_cargar_demo_hidro)
+        st.button("🧪 Cargar Muestras Demo Oficiales", key="btn_hero_demo", width="stretch", on_click=_cb_cargar_demo_hidro)
 
     st.stop()
 
@@ -681,7 +774,12 @@ with st.container(border=True):
     pct_conf = (n_conf / n_tot * 100.0) if n_tot > 0 else 0.0
 
     k1.metric("Muestras Evaluadas", f"{n_tot} fuentes", f"{df_procesado['Tipo_Fuente'].nunique() if 'Tipo_Fuente' in df_procesado.columns else 1} tipos de captación")
-    k2.metric("Balance Iónico Promedio", cbe_txt, "Calidad Conforme" if cbe_med <= 5.0 else ("Aceptable" if cbe_med <= 10.0 else "Revisar Análisis"), delta_color="normal" if cbe_med <= 5.0 else "inverse")
+    cbe_estado = (
+        "Sin datos" if pd.isna(cbe_med)
+        else ("Calidad Conforme" if cbe_med <= 5.0 else ("Aceptable" if cbe_med <= 10.0 else "Revisar Análisis"))
+    )
+    cbe_delta_color = "off" if pd.isna(cbe_med) else ("normal" if cbe_med <= 5.0 else "inverse")
+    k2.metric("Balance Iónico Promedio", cbe_txt, cbe_estado, delta_color=cbe_delta_color)
     k3.metric("Facies Dominante", facies_dom, f"{pct_facies:.0f}% del total")
     k4.metric("Conformidad NOM-127", f"{pct_conf:.1f}%", f"{n_conf} de {n_tot} muestras conformes", delta_color="normal" if pct_conf >= 70.0 else "inverse")
 
@@ -721,7 +819,7 @@ with tab_piper:
             st.markdown("<h4 style='color:#691C32; margin:0 0 10px 0; font-size:13.5px; font-weight:700;'>🔬 Interpretación de Facies y Control</h4>", unsafe_allow_html=True)
 
             # Selector para aislar muestra individual
-            muestras_aptas_list = sorted(df_procesado[df_procesado['Apta_Piper'] == True]['Muestra'].astype(str).tolist()) if 'Apta_Piper' in df_procesado.columns else sorted(df_procesado['Muestra'].astype(str).tolist())
+            muestras_aptas_list = sorted(df_procesado[df_procesado['Apta_Piper'].astype(bool)]['Muestra'].astype(str).tolist()) if 'Apta_Piper' in df_procesado.columns else sorted(df_procesado['Muestra'].astype(str).tolist())
             opciones_muestra = ["🔍 Todas las fuentes ({})".format(len(muestras_aptas_list))] + muestras_aptas_list
             muestra_enfocada = st.selectbox(
                 "Enfocar o Aislar Fuente Individual:",
@@ -740,9 +838,9 @@ with tab_piper:
                     cbe_str = f"{cbe_v:+.2f}%" if pd.notna(cbe_v) else "N/D"
                     st.markdown(f"""
                     <div style='background:#f1f5f9; border-left:3.5px solid #691C32; padding:7px 10px; border-radius:4px; margin:8px 0; font-size:11px; line-height:1.5;'>
-                        <span style='font-weight:700; color:#691C32;'>📍 Fuente Enfocada: {r_sel['Muestra']}</span><br>
-                        <span style='color:#334155;'><b>Facies:</b> {r_sel.get('Facies_Piper', 'N/D')}</span><br>
-                        <span style='color:#475569;'><b>Cuadrante:</b> {r_sel.get('Cuadrante_Piper', 'N/D')} | <b>CBE:</b> {cbe_str}</span>
+                        <span style='font-weight:700; color:#691C32;'>📍 Fuente Enfocada: {html.escape(str(r_sel['Muestra']))}</span><br>
+                        <span style='color:#334155;'><b>Facies:</b> {html.escape(str(r_sel.get('Facies_Piper', 'N/D')))}</span><br>
+                        <span style='color:#475569;'><b>Cuadrante:</b> {html.escape(str(r_sel.get('Cuadrante_Piper', 'N/D')))} | <b>CBE:</b> {html.escape(str(cbe_str))}</span>
                     </div>
                     """, unsafe_allow_html=True)
 
@@ -777,9 +875,9 @@ with tab_piper:
 
             col_btn_all, col_btn_none = st.columns(2)
             with col_btn_all:
-                st.button("👁️ Mostrar Todas", key="btn_act_todas_fac", use_container_width=True, on_click=_activar_todas, help="Activar todas las familias hidrogeoquímicas")
+                st.button("👁️ Mostrar Todas", key="btn_act_todas_fac", width="stretch", on_click=_activar_todas, help="Activar todas las familias hidrogeoquímicas")
             with col_btn_none:
-                st.button("🚫 Ocultar Todas", key="btn_des_todas_fac", use_container_width=True, on_click=_limpiar_todas, help="Desactivar todas las familias para aislar una")
+                st.button("🚫 Ocultar Todas", key="btn_des_todas_fac", width="stretch", on_click=_limpiar_todas, help="Desactivar todas las familias para aislar una")
 
             # Inyectar estilos CSS maestros de alineación y tarjetas periciales
             css_buttons = """
@@ -958,7 +1056,7 @@ with tab_piper:
                     st.button(
                         label_txt,
                         key=f"btn_fac_{i}",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_toggle_fam,
                         args=(fac_nom,),
                         help=f"Clic para {'ocultar de' if is_active else 'mostrar en'} el diagrama y tabla: {fac_nom}"
@@ -998,7 +1096,7 @@ with tab_piper:
         }
         for col_f, f_pat in fmt_dict.items():
             if col_f in df_tab_p.columns:
-                df_tab_p[col_f] = df_tab_p[col_f].apply(lambda x: f_pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
+                df_tab_p[col_f] = df_tab_p[col_f].apply(lambda x, pat=f_pat: pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
         st.dataframe(df_tab_p, width="stretch", hide_index=True)
 
 # -----------------------------------------------------------------------------
@@ -1061,7 +1159,7 @@ with tab_riego:
         }
         for col_f, f_pat in fmt_riego.items():
             if col_f in df_riego_v.columns:
-                df_riego_v[col_f] = df_riego_v[col_f].apply(lambda x: f_pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
+                df_riego_v[col_f] = df_riego_v[col_f].apply(lambda x, pat=f_pat: pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
 
         rename_riego = {}
         if df_procesado.get('CE_Estimada', pd.Series([False])).any():
@@ -1099,7 +1197,7 @@ with tab_gibbs:
         }
         for col_f, f_pat in fmt_geo.items():
             if col_f in df_geo_v.columns:
-                df_geo_v[col_f] = df_geo_v[col_f].apply(lambda x: f_pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
+                df_geo_v[col_f] = df_geo_v[col_f].apply(lambda x, pat=f_pat: pat.format(x) if pd.notna(x) and isinstance(x, (int, float, np.floating, np.integer)) else ("" if pd.isna(x) else str(x)))
         st.dataframe(df_geo_v, width="stretch", hide_index=True)
 
 # -----------------------------------------------------------------------------
@@ -1142,7 +1240,11 @@ with tab_nom:
 
     cols_nom_show = ['Muestra', 'Tipo_Fuente', 'Estatus_NOM127', 'Total_Evaluados', 'Conformes', 'Alertas', 'No_Conformes', 'Parametros_Excedidos', 'Parametros_Alerta']
     cols_nom_pres = [c for c in cols_nom_show if c in df_aud_filtrado.columns]
-    st.dataframe(df_aud_filtrado[cols_nom_pres], width="stretch", hide_index=True)
+    df_nom_vista = df_aud_filtrado[cols_nom_pres]
+    if 'Estatus_NOM127' in cols_nom_pres and not df_nom_vista.empty:
+        st.dataframe(df_nom_vista.style.map(color_estatus_nom, subset=['Estatus_NOM127']), width="stretch", hide_index=True)
+    else:
+        st.dataframe(df_nom_vista, width="stretch", hide_index=True)
 
     with st.expander("📚 Catálogo Oficial de Límites Máximos Permisibles (NOM-127-SSA1-2021)", expanded=False):
         guia_norma = [
@@ -1181,7 +1283,13 @@ with tab_geo:
 
     if tiene_muestras_geo:
         if 'Estatus_NOM127' not in df_geo_pts.columns and not df_auditoria.empty:
-            df_geo_pts = df_geo_pts.merge(df_auditoria[['Muestra', 'Estatus_NOM127', 'Parametros_Excedidos']], on='Muestra', how='left')
+            cols_aud_geo = [c for c in ['Estatus_NOM127', 'Parametros_Excedidos'] if c in df_auditoria.columns]
+            if df_auditoria.index.isin(df_geo_pts.index).any() and len(df_auditoria) == len(df_procesado):
+                df_geo_pts[cols_aud_geo] = df_auditoria.reindex(df_geo_pts.index)[cols_aud_geo]
+            else:
+                claves_m = ['Muestra', 'Fecha'] if ('Fecha' in df_geo_pts.columns and 'Fecha' in df_auditoria.columns) else ['Muestra']
+                aud_dedup = df_auditoria[claves_m + cols_aud_geo].drop_duplicates(subset=claves_m, keep='first')
+                df_geo_pts = df_geo_pts.merge(aud_dedup, on=claves_m, how='left')
 
         col_criterio = st.radio(
             "Simbología de Fuentes en Geovisor:",
@@ -1275,9 +1383,9 @@ with tab_geo:
                 }
             })
 
-    geojson_muestras_str = json.dumps({"type": "FeatureCollection", "features": features_pts})
-    geojson_poly_str = json.dumps(poligono_geojson) if poligono_geojson else "null"
-    bounds_encuadre_str = json.dumps(bounds_encuadre)
+    geojson_muestras_str = dumps_seguro({"type": "FeatureCollection", "features": features_pts})
+    geojson_poly_str = dumps_seguro(poligono_geojson) if poligono_geojson else "null"
+    bounds_encuadre_str = dumps_seguro(bounds_encuadre)
     url_pmtiles_srv_geo = obtener_url_pmtiles()
     tiene_poligono_geo = poligono_geojson is not None
     n_muestras_geo = len(features_pts)
@@ -1335,13 +1443,9 @@ with tab_geo:
         <meta charset="utf-8" />
         <title>Geovisor Hidrogeoquímico</title>
         <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
-        <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-        <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-        <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
-        <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.css" type="text/css" />
-        <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+        {MAPLIBRE_HEAD_ASSETS}
         <style>
+            {MAPLIBRE_BASE_CSS}
             html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }}
             #map {{ position: absolute; top: 0; bottom: 0; width: 100%; height: 100%; background: #f8fafc; border-radius: 8px; }}
 
@@ -1698,6 +1802,8 @@ with tab_geo:
         </div>
 
         <script>
+            {MAPLIBRE_JS_ESCAPE}
+            {MAPLIBRE_PMTILES_RESOLVER_JS}
             let protocol = new pmtiles.Protocol();
             maplibregl.addProtocol("pmtiles", protocol.tile);
 
@@ -1709,28 +1815,8 @@ with tab_geo:
                 container: 'map',
                 style: {{
                     'version': 8,
-                    'sources': {{
-                        'base-light': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                        'base-sat': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, Maxar' }},
-                        'base-topo': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                        'base-osm': {{ 'type': 'raster', 'tiles': ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], 'tileSize': 256, 'attribution': '© OpenStreetMap' }},
-                        'base-street': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                        'base-terrain': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                        'base-ocean': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, GEBCO' }},
-                        'base-dark': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                        'base-google': {{ 'type': 'raster', 'tiles': ['https://mt1.google.com/vt/lyrs=s&x={{x}}&y={{y}}&z={{z}}'], 'tileSize': 256, 'attribution': 'Google Satellite' }}
-                    }},
-                    'layers': [
-                        {{ 'id': 'base-light-layer', 'type': 'raster', 'source': 'base-light', 'layout': {{ 'visibility': 'visible' }} }},
-                        {{ 'id': 'base-sat-layer', 'type': 'raster', 'source': 'base-sat', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-topo-layer', 'type': 'raster', 'source': 'base-topo', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-osm-layer', 'type': 'raster', 'source': 'base-osm', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-street-layer', 'type': 'raster', 'source': 'base-street', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-terrain-layer', 'type': 'raster', 'source': 'base-terrain', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-ocean-layer', 'type': 'raster', 'source': 'base-ocean', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-dark-layer', 'type': 'raster', 'source': 'base-dark', 'layout': {{ 'visibility': 'none' }} }},
-                        {{ 'id': 'base-google-layer', 'type': 'raster', 'source': 'base-google', 'layout': {{ 'visibility': 'none' }}, 'paint': {{ 'raster-opacity': 0.35, 'raster-saturation': -1.0 }} }}
-                    ]
+                    'sources': {MAPLIBRE_9_BASEMAPS_SOURCES_JS},
+                    'layers': {MAPLIBRE_9_BASEMAPS_LAYERS_JS}
                 }},
                 center: [{c_lon_cen}, {c_lat_cen}],
                 zoom: 10.5,
@@ -1738,120 +1824,7 @@ with tab_geo:
                 preserveDrawingBuffer: true
             }});
 
-            const iconExpandSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
-            const iconCompressSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
-
-            class FullscreenCustomControl {{
-                onAdd(mapInstance) {{
-                    this._map = mapInstance;
-                    this._cssFsActive = false;
-                    this._savedFrameCss = null;
-                    this._savedBodyCss = null;
-                    this._container = document.createElement('div');
-                    this._container.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-
-                    const btn = document.createElement('button');
-                    btn.id = 'btn-fs-visor';
-                    btn.type = 'button';
-                    btn.innerHTML = iconExpandSVG;
-                    btn.title = 'Pantalla Completa';
-                    btn.style.width = '30px';
-                    btn.style.height = '30px';
-                    btn.style.display = 'flex';
-                    btn.style.alignItems = 'center';
-                    btn.style.justifyContent = 'center';
-                    btn.style.background = '#ffffff';
-                    btn.style.cursor = 'pointer';
-                    btn.style.border = 'none';
-
-                    const getFrameEl = () => {{ try {{ return window.frameElement || null; }} catch (e) {{ return null; }} }};
-                    const updateBtnUI = (active) => {{
-                        btn.innerHTML = active ? iconCompressSVG : iconExpandSVG;
-                        btn.title = active ? 'Salir de Pantalla Completa (Esc)' : 'Pantalla Completa';
-                        setTimeout(() => {{ mapInstance.resize(); }}, 160);
-                    }};
-                    const setCssFs = (enable) => {{
-                        const frameEl = getFrameEl();
-                        if (enable) {{
-                            if (frameEl) {{
-                                if (this._savedFrameCss === null) this._savedFrameCss = frameEl.style.cssText || '';
-                                frameEl.style.cssText = (this._savedFrameCss ? this._savedFrameCss + ';' : '') +
-                                    'position:fixed !important; inset:0px !important; width:100vw !important; height:100vh !important; max-width:100vw !important; z-index:999999 !important; background:#ffffff !important; border:none !important; border-radius:0 !important;';
-                            }} else {{
-                                if (this._savedBodyCss === null) this._savedBodyCss = document.body.style.cssText || '';
-                                document.body.style.cssText = (this._savedBodyCss ? this._savedBodyCss + ';' : '') +
-                                    'position:fixed !important; inset:0px !important; width:100vw !important; height:100vh !important; z-index:999999 !important; border-radius:0 !important;';
-                            }}
-                            this._cssFsActive = true;
-                            updateBtnUI(true);
-                        }} else {{
-                            if (frameEl && this._savedFrameCss !== null) {{
-                                frameEl.style.cssText = this._savedFrameCss;
-                                this._savedFrameCss = null;
-                            }}
-                            if (this._savedBodyCss !== null) {{
-                                document.body.style.cssText = this._savedBodyCss;
-                                this._savedBodyCss = null;
-                            }}
-                            this._cssFsActive = false;
-                            updateBtnUI(false);
-                        }}
-                    }};
-
-                    btn.onclick = () => {{
-                        const isFull = !!(document.fullscreenElement || document.webkitFullscreenElement || this._cssFsActive);
-                        if (isFull) {{
-                            if (this._cssFsActive) setCssFs(false);
-                            if (document.fullscreenElement && document.exitFullscreen) {{
-                                document.exitFullscreen().catch(() => {{}});
-                            }} else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {{
-                                document.webkitExitFullscreen();
-                            }}
-                            return;
-                        }}
-                        const frameEl = getFrameEl();
-                        if (frameEl) {{
-                            try {{
-                                frameEl.setAttribute('allowfullscreen', 'true');
-                                const cur = frameEl.getAttribute('allow') || '';
-                                if (!cur.includes('fullscreen')) frameEl.setAttribute('allow', (cur ? cur + '; ' : '') + 'fullscreen');
-                            }} catch (e) {{}}
-                        }}
-                        const target = document.documentElement;
-                        const req = target.requestFullscreen || target.webkitRequestFullscreen;
-                        if (req) {{
-                            try {{
-                                Promise.resolve(req.call(target))
-                                    .then(() => updateBtnUI(true))
-                                    .catch(() => setCssFs(true));
-                            }} catch (e) {{
-                                setCssFs(true);
-                            }}
-                        }} else {{
-                            setCssFs(true);
-                        }}
-                    }};
-
-                    const onNativeFsChange = () => {{
-                        const nativeActive = !!(document.fullscreenElement || document.webkitFullscreenElement);
-                        if (!nativeActive && !this._cssFsActive) updateBtnUI(false);
-                        else if (nativeActive) updateBtnUI(true);
-                    }};
-                    document.addEventListener('fullscreenchange', onNativeFsChange);
-                    document.addEventListener('webkitfullscreenchange', onNativeFsChange);
-                    window.addEventListener('keydown', (ev) => {{
-                        if (ev.key === 'Escape' && this._cssFsActive) setCssFs(false);
-                    }});
-
-                    this._container.appendChild(btn);
-                    return this._container;
-                }}
-                onRemove() {{
-                    this._container.parentNode.removeChild(this._container);
-                    this._map = undefined;
-                }}
-            }}
-
+            {MAPLIBRE_FULLSCREEN_CTRL_JS}
             map.addControl(new FullscreenCustomControl(), 'top-right');
             map.addControl(new maplibregl.NavigationControl({{ showCompass: true, showZoom: true }}), 'top-right');
             map.addControl(new maplibregl.AttributionControl({{ compact: false }}), 'bottom-right');
@@ -2163,8 +2136,10 @@ with tab_geo:
                 }}
 
                 if (props.esCirculo || props.radioM) {{
-                    const radioM = props.radioM || 1000;
-                    const areaHa = props.areaHa || (turf.area(feat) / 10000).toFixed(2);
+                    const radioMRaw = Number(props.radioM);
+                    const radioM = (Number.isFinite(radioMRaw) && radioMRaw > 0) ? radioMRaw : 1000;
+                    const areaHaRaw = Number(props.areaHa);
+                    const areaHa = Number.isFinite(areaHaRaw) ? areaHaRaw.toFixed(2) : (turf.area(feat) / 10000).toFixed(2);
                     const radioTxt = radioM >= 1000 ? `${{(radioM / 1000).toFixed(2)}} km` : `${{radioM}} m`;
                     const areaKm2 = (turf.area(feat) / 1e6).toFixed(2);
                     return {{
@@ -2241,11 +2216,7 @@ with tab_geo:
                 }}
             }});
 
-            const basemapLayerIds = [
-                'base-light-layer', 'base-sat-layer', 'base-topo-layer',
-                'base-osm-layer', 'base-street-layer', 'base-terrain-layer',
-                'base-ocean-layer', 'base-dark-layer', 'base-google-layer'
-            ];
+            const basemapLayerIds = {MAPLIBRE_9_BASEMAPS_IDS_JS};
             function cambiarMapaBase(selected) {{
                 basemapLayerIds.forEach(id => {{
                     if (map.getLayer(id)) {{
@@ -2401,14 +2372,7 @@ with tab_geo:
                 }}
 
                 // 2. REPDA Nacional Completo (Vector Tiles PMTiles)
-                let pmtilesUrlGeo = '{url_pmtiles_srv_geo}';
-                if (!pmtilesUrlGeo.startsWith('http://') && !pmtilesUrlGeo.startsWith('https://')) {{
-                    let baseOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '';
-                    if (!baseOrigin && document.referrer) {{
-                        try {{ baseOrigin = new URL(document.referrer).origin; }} catch (err) {{}}
-                    }}
-                    pmtilesUrlGeo = (baseOrigin || '') + pmtilesUrlGeo;
-                }}
+                let pmtilesUrlGeo = resolvePmtilesUrl({dumps_seguro(url_pmtiles_srv_geo)});
                 map.addSource('repda-nacional-src', {{
                     type: 'vector',
                     url: 'pmtiles://' + pmtilesUrlGeo,
@@ -2510,11 +2474,11 @@ with tab_geo:
                             <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; min-width:220px; line-height:1.45;">
                                 <div style="font-weight:700; color:#166534; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #166534; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                     <span>🇲🇽 Concesión REPDA Nacional</span>
-                                    <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{p.f || '--'}}</span>
+                                    <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{escH(p.f || '--')}}</span>
                                 </div>
-                                <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{p.t || '--'}}</span></div>
-                                ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{p.e}}</div>` : ''}}
-                                <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{p.u || '--'}}</span></div>
+                                <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{escH(p.t || '--')}}</span></div>
+                                ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{escH(p.e)}}</div>` : ''}}
+                                <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{escH(p.u || '--')}}</span></div>
                                 <div style="margin-bottom:2px;"><b>Volumen Anual:</b> <b>${{volM3}}</b> m³/año (${{volHm3}} hm³/año)</div>
                                 <div style="font-size:9.5px; color:#64748b; margin-top:4px;">Coordenadas: ${{latFmt}}° N, ${{lonFmt}}° W</div>
                             </div>
@@ -2586,7 +2550,7 @@ with tab_geo:
     </body>
     </html>
     """
-    components.html(html_maplibre, height=680)
+    renderizar_html_iframe(html_maplibre, height=680)
 
 # -----------------------------------------------------------------------------
 # TAB 7: EXPORTACIÓN PERICIAL
@@ -2621,12 +2585,16 @@ with tab_export:
             </div>
         """, unsafe_allow_html=True)
         if tiene_coords:
-            bytes_kmz = generar_kmz_hidrogeoquimico(df_valid_geo, df_auditoria, clave_sel or "Acuifero", nombre_sel or "Oficial", poligono_geojson)
-            btn_kmz = generar_enlace_descarga(
-                bytes_kmz, f"hidroquimica_{clave_sel or 'acuifero'}.kmz",
-                "application/vnd.google-earth.kmz", "Descargar Paquete KMZ (.kmz)", icon="🌐"
+            st.download_button(
+                label="🌐 Descargar Paquete KMZ (.kmz)",
+                data=lambda _df_v=df_valid_geo, _df_a=df_auditoria, _clv=clave_sel or "Acuifero", _nom=nombre_sel or "Oficial", _poly=poligono_geojson: generar_kmz_hidrogeoquimico(_df_v, _df_a, _clv, _nom, _poly),
+                file_name=f"hidroquimica_{clave_sel or 'acuifero'}.kmz",
+                mime="application/vnd.google-earth.kmz",
+                type="primary",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_hidro_kmz_{clave_sel or 'acuifero'}",
             )
-            st.markdown(btn_kmz, unsafe_allow_html=True)
         else:
             st.markdown("<div style='background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 12px; font-size: 11.5px; color: #64748b; text-align: center;'>⚠️ Requiere columnas de 'Latitud' y 'Longitud' georreferenciadas.</div>", unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
@@ -2643,12 +2611,16 @@ with tab_export:
             </div>
         """, unsafe_allow_html=True)
         if tiene_coords:
-            bytes_shp = generar_shapefile_hidrogeoquimico(df_valid_geo, df_auditoria, f"hidroquimica_{clave_sel or 'acuifero'}")
-            btn_shp = generar_enlace_descarga(
-                bytes_shp, f"shapefile_hidroquimica_{clave_sel or 'acuifero'}.zip",
-                "application/zip", "Descargar Shapefile ZIP (.zip)", icon="🗺️"
+            st.download_button(
+                label="🗺️ Descargar Shapefile ZIP (.zip)",
+                data=lambda _df_v=df_valid_geo, _df_a=df_auditoria, _pref=f"hidroquimica_{clave_sel or 'acuifero'}": generar_shapefile_hidrogeoquimico(_df_v, _df_a, _pref),
+                file_name=f"shapefile_hidroquimica_{clave_sel or 'acuifero'}.zip",
+                mime="application/zip",
+                type="primary",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_hidro_shp_{clave_sel or 'acuifero'}",
             )
-            st.markdown(btn_shp, unsafe_allow_html=True)
         else:
             st.markdown("<div style='background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 12px; font-size: 11.5px; color: #64748b; text-align: center;'>⚠️ Requiere columnas de 'Latitud' y 'Longitud' georreferenciadas.</div>", unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
@@ -2666,13 +2638,16 @@ with tab_export:
                 </p>
             </div>
         """, unsafe_allow_html=True)
-        bytes_excel_res = generar_reporte_excel_hidrogeoquimico(df_procesado, df_auditoria, clave_sel or "Acuifero", nombre_sel or "Oficial")
-        btn_excel = generar_enlace_descarga(
-            bytes_excel_res, f"Informe_Hidroquimico_{clave_sel or 'Acuifero'}.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "Descargar Libro Excel (.xlsx)", icon="📊"
+        st.download_button(
+            label="📊 Descargar Libro Excel (.xlsx)",
+            data=lambda _df_p=df_procesado, _df_a=df_auditoria, _clv=clave_sel or "Acuifero", _nom=nombre_sel or "Oficial": generar_reporte_excel_hidrogeoquimico(_df_p, _df_a, _clv, _nom),
+            file_name=f"Informe_Hidroquimico_{clave_sel or 'Acuifero'}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            width="stretch",
+            on_click="ignore",
+            key=f"dl_hidro_xlsx_{clave_sel or 'Acuifero'}",
         )
-        st.markdown(btn_excel, unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
 
     # 4. Capa GeoJSON
@@ -2687,14 +2662,20 @@ with tab_export:
             </div>
         """, unsafe_allow_html=True)
         if tiene_coords:
-            pts_geom = [Point(xy) for xy in zip(df_valid_geo['Longitud'], df_valid_geo['Latitud'])]
-            gdf_pts = gpd.GeoDataFrame(df_valid_geo, geometry=pts_geom, crs="EPSG:4326")
-            bytes_geojson = gdf_pts.to_json().encode('utf-8')
-            btn_geojson = generar_enlace_descarga(
-                bytes_geojson, f"capa_hidroquimica_{clave_sel or 'acuifero'}.geojson",
-                "application/geo+json", "Descargar GeoJSON (.geojson)", icon="🌐"
+            def _construir_geojson_hidro(_df_v=df_valid_geo):
+                pts_geom = [Point(xy) for xy in zip(_df_v['Longitud'], _df_v['Latitud'])]
+                return gpd.GeoDataFrame(_df_v, geometry=pts_geom, crs="EPSG:4326").to_json().encode('utf-8')
+
+            st.download_button(
+                label="🌐 Descargar GeoJSON (.geojson)",
+                data=_construir_geojson_hidro,
+                file_name=f"capa_hidroquimica_{clave_sel or 'acuifero'}.geojson",
+                mime="application/geo+json",
+                type="primary",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_hidro_geojson_{clave_sel or 'acuifero'}",
             )
-            st.markdown(btn_geojson, unsafe_allow_html=True)
         else:
             st.markdown("<div style='background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 12px; font-size: 11.5px; color: #64748b; text-align: center;'>⚠️ Requiere columnas de 'Latitud' y 'Longitud' georreferenciadas.</div>", unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)

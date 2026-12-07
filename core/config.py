@@ -45,7 +45,7 @@ MAPA_ADN = {
                    "Tipo de acuífero", "Parámetros hidráulicos", "Piezometría", "Comportamiento hidráulico",
                    "Hidrogeoquímica y calidad del agua subterránea", "Entradas", "Salidas", "Cambio de almacenamiento ΔV(S)",
                    "Recarga total media anual (R)", "Descarga natural comprometida (DNC)", "Volumen de extracción de aguas subterráneas (VEAS)",
-                   "Disponibilidad media anual de agua subterránea (DMA)", "Situación Administrativa del Acuífero"],
+                   "Disponibilidad media anual de agua subterránea (DMA)"],
     
     "SUB_SUBTITULOS": ["Profundidad al nivel estático", "Elevación del nivel estático", "Evolución del nivel estático", "Recarga vertical (Rv)",
                        "Retornos por riego (Rr)", "Recarga incidental (Ri)", "Entradas por flujo subterráneo horizontal (Eh)",
@@ -99,15 +99,11 @@ TEXTOS_REEMPLAZO = {
         "La NOM establece para el cálculo de la disponibilidad de aguas subterráneas la realización de un balance de las mismas donde se defina de manera precisa la recarga, de ésta deducir los volúmenes comprometidos con otros acuíferos, la demanda de los ecosistemas y el volumen concesionado vigente en el Registro Público Nacional del Agua (REPNA). Los resultados técnicos que se publiquen deberán estar respaldados por un documento en el que se sintetice la información, se especifique claramente el balance de aguas subterráneas y la disponibilidad de agua subterránea susceptible de concesionar.",
         "La publicación de la disponibilidad servirá de sustento técnico-legal para la administración de las aguas nacionales del subsuelo."
     ],
-    "BOMBEO (B)": [
-        "De acuerdo con el REPNA con fecha de corte al 30 de septiembre del 2025, se reportan un total de 53,087 aprovechamientos de agua subterránea, de los cuales 21,826 (41.1%) se destinan al uso agrícola, 18,330 (34.5%) a diferentes usos, 5,535 (10.4%) a uso pecuario, 3,241 (6.1%) a servicios, 2,198 (4.1%) a uso público-urbano, 1,020 (1.9%) a uso industrial, 800 (1.5%) a uso doméstico, 135 (0.3%) a acuacultura, 1 a generación de energía eléctrica y 1 a uso agroindustrial.",
-        "El volumen total en conjunto para esa fecha asciende a 5,127.1 hm3/año del cual 1,994.5 hm3/año (38.9%) corresponde a uso agrícola, 1,667.7 hm3/año (32.5%) a usos múltiples , 669.4 hm3/año (13%) a servicios, 651.5 hm3/año (12.7%) a uso público-urbano, 89 hm3/año (1.7%) a uso industrial, 34.3 hm3/año (0.7 %) a uso pecuario, 18.4 hm3/año (0.4%) a acuacultura y 2.4 hm3/año (0.1%) a otros usos como generación de energía eléctrica, doméstico y agroindustrial."
-    ],
+    "BOMBEO (B)": [],
     "RECARGA VERTICAL (RV)":["Es uno de los términos que mayor incertidumbre implica su cálculo. La recarga vertical incluye las componentes de recarga natural: infiltración de agua de lluvia y de los escurrimientos de agua superficial, así como, en su caso, los excedentes del agua destinada al uso agrícola y de las pérdidas en las redes de distribución de agua potable y alcantarillado.",
                              "Por lo anterior, su valor será despejado de la ecuación general de balance:"],
     
-    "VOLUMEN DE EXTRACCIÓN DE AGUAS SUBTERRÁNEAS (VEAS)":["El  volumen de extracción de aguas subterráneas se determina sumando los volúmenes anuales de agua asignados o concesionados por la Comisión mediante títulos inscritos en el REPNA, los volúmenes de agua que se encuentren en proceso de registro y titulación y, en su caso, los volúmenes de agua correspondientes a reservas, reglamentos y programación hídrica, todos ellos referidos a una fecha de corte específica, así como los volúmenes de extracción en  zonas de libre alumbramiento suspendido, estimados con base en los estudios técnicos, que sean efectivamente extraídos, aunque no hayan sido titulados ni registrados.",
-    "El volumen anual de extracción, de acuerdo con los valores proporcionados por la Subdirección General de Administración del Agua y la Gerencia de Planificación Hídrica, con fecha de corte 30 de septiembre de 2025, es de 19.116755 hm3/año."],
+    "VOLUMEN DE EXTRACCIÓN DE AGUAS SUBTERRÁNEAS (VEAS)":["El volumen de extracción de aguas subterráneas se determina sumando los volúmenes anuales de agua asignados o concesionados por la Comisión mediante títulos inscritos en el REPNA, los volúmenes de agua que se encuentren en proceso de registro y titulación y, en su caso, los volúmenes de agua correspondientes a reservas, reglamentos y programación hídrica, todos ellos referidos a una fecha de corte específica, así como los volúmenes de extracción en zonas de libre alumbramiento suspendido, estimados con base en los estudios técnicos, que sean efectivamente extraídos, aunque no hayan sido titulados ni registrados."],
     
     "ENTRADAS":["De acuerdo con el modelo conceptual de funcionamiento hidrodinámico del acuífero, la recarga total que recibe (R) ocurre por flujo subterráneo horizontal (Eh) y por recarga vertical (Rv)."]
 }

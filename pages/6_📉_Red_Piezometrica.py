@@ -6,186 +6,95 @@ Desacoplamiento de modelo matemático vs renderizado para interactividad instant
 """
 
 import os
-import io
 import re
 import html
 import math
 import json
 import base64
-import zipfile
+import hashlib
 import tempfile
+import threading
 import unicodedata
 from pathlib import Path
 
+import pyarrow.parquet as pq
+import shapely
 import streamlit as st
-import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
 from scipy.spatial import ConvexHull
+from scipy.interpolate import RegularGridInterpolator
 from matplotlib.path import Path as MplPath
 
 try:
     import geopandas as gpd
-    from shapely.geometry import LineString, Point, Polygon, MultiPolygon, mapping
+    import shapely
+    from shapely.geometry import Point, Polygon, mapping
     GEOPANDAS_INSTALADO = True
 except ImportError:
     GEOPANDAS_INSTALADO = False
 
+
+def _reproyectar_geometria_pyproj(geom, tr_fn):
+    """Reproyecta una geometría Shapely mediante shapely.transform vectorizado."""
+    if geom is None or geom.is_empty:
+        return geom
+    return shapely.transform(
+        geom,
+        lambda coords: np.column_stack(tr_fn(coords[:, 0], coords[:, 1])) if len(coords) else coords,
+    )
+
 # Importaciones del Core
 from utils.styles import inyectar_css_oficial, banner_institucional
-from core.data_loader import CARPETA_DATOS, cargar_catalogo, cargar_datos_maestros, DIRECTORIO_RAIZ
-from core.pmtiles_server import asegurar_servidor_pmtiles, obtener_url_pmtiles
-
-try:
-    import datetime
-    from docx import Document
-    from docx.shared import Cm, Pt, RGBColor
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-    from core.word_utils import activar_ortografia_y_gramatica_es_mx, configurar_encabezado_repetible_y_paginacion
-    DOCX_DISPONIBLE = True
-except ImportError:
-    DOCX_DISPONIBLE = False
-
-# =======================================================
-# ⚡ FUNCIÓN MÁGICA: Descargas Cero-Rerun (Scope Global)
-# =======================================================
-def generar_enlace_descarga(data, filename, mime, label):
-    """Genera un enlace de descarga en Base64 que opera 100% en el cliente sin causar rerun en Streamlit."""
-    b64 = base64.b64encode(data).decode()
-    return f'<a href="data:{mime};base64,{b64}" download="{filename}" class="btn-descarga-html">{label}</a>'
-# =======================================================
-# 📥 HELPERS: PLANTILLA EXCEL Y CARGA DE DATOS LOCALES
-# =======================================================
-def generar_plantilla_excel_piezo():
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df_ejemplo = pd.DataFrame([
-            {
-                'Pozo': 'PZ-01_San_Pedro',
-                'Latitud': 21.8853,
-                'Longitud': -102.2915,
-                'Elev.Terr': 1885.0,
-                '2020': 42.5,
-                '2021': 43.1,
-                '2022': 44.0,
-                '2023': 44.8,
-                '2024': 45.6
-            },
-            {
-                'Pozo': 'PZ-02_El_Sauz',
-                'Latitud': 21.9120,
-                'Longitud': -102.3204,
-                'Elev.Terr': 1860.0,
-                '2020': 38.0,
-                '2021': 38.9,
-                '2022': 39.5,
-                '2023': 40.2,
-                '2024': 41.0
-            },
-            {
-                'Pozo': 'PZ-03_La_Labor',
-                'Latitud': 21.8402,
-                'Longitud': -102.2610,
-                'Elev.Terr': 1902.0,
-                '2020': 50.1,
-                '2021': 51.0,
-                '2022': 51.8,
-                '2023': 52.7,
-                '2024': 53.5
-            }
-        ])
-        df_ejemplo.to_excel(writer, sheet_name='Mediciones_Piezometricas', index=False)
-
-        df_instrucciones = pd.DataFrame([
-            {'Campo': 'Pozo', 'Descripcion': 'Nombre o identificador único del pozo de monitoreo', 'Ejemplo': 'PZ-01_San_Pedro'},
-            {'Campo': 'Latitud', 'Descripcion': 'Coordenada en grados decimales WGS84 (positivo en México)', 'Ejemplo': '21.8853'},
-            {'Campo': 'Longitud', 'Descripcion': 'Coordenada en grados decimales WGS84 (negativo en México)', 'Ejemplo': '-102.2915'},
-            {'Campo': 'Elev.Terr', 'Descripcion': 'Elevación del brocal o terreno en metros sobre el nivel del mar (msnm)', 'Ejemplo': '1885.0'},
-            {'Campo': 'Años (Columnas)', 'Descripcion': 'Profundidad al Nivel Estático (NE) en metros para cada año medido', 'Ejemplo': '45.6'}
-        ])
-        df_instrucciones.to_excel(writer, sheet_name='Guia_Llenado', index=False)
-    return output.getvalue()
-
-
-def procesar_archivo_piezo_local(archivo, clave_acuifero, nombre_acuifero):
-    try:
-        if archivo.name.lower().endswith(('.xlsx', '.xls')):
-            df = pd.read_excel(archivo)
-        else:
-            try:
-                df = pd.read_csv(archivo, encoding='utf-8-sig')
-            except Exception:
-                df = pd.read_csv(archivo, encoding='latin1')
-
-        df.columns = df.columns.astype(str).str.strip()
-        cols_upper = [c.upper() for c in df.columns]
-
-        col_pozo = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['POZO', 'NOM_POZ', 'ID', 'NOMBRE', 'CLAVE_POZ'])), None)
-        col_lat = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['LATITUD', 'LAT', 'Y', 'NORTH'])), None)
-        col_lon = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['LONGITUD', 'LON', 'LNG', 'X', 'WEST'])), None)
-        col_elev = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['ELEV', 'COTA', 'ALTITUD', 'MSNM', 'Z'])), None)
-
-        if not col_pozo or not col_lat or not col_lon:
-            return None, "El archivo debe contener al menos las columnas 'Pozo', 'Latitud' y 'Longitud'."
-
-        renombre_anios = {}
-        for col in df.columns:
-            m = re.search(r'(19\d{2}|20\d{2})', str(col))
-            if m:
-                renombre_anios[col] = m.group(1)
-
-        if renombre_anios:
-            df = df.rename(columns=renombre_anios)
-            columnas_anios = list(renombre_anios.values())
-            id_vars = [col_pozo, col_lat, col_lon]
-            if col_elev and col_elev in df.columns:
-                id_vars.append(col_elev)
-
-            df_largo = df.melt(id_vars=id_vars, value_vars=columnas_anios, var_name='Año', value_name='Profundidad_NE')
-            rename_dict = {col_pozo: 'Pozo', col_lat: 'Latitud', col_lon: 'Longitud'}
-            if col_elev:
-                rename_dict[col_elev] = 'Elev.Terr'
-            df_largo = df_largo.rename(columns=rename_dict)
-        else:
-            col_anio = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['AÑO', 'ANIO', 'YEAR', 'FECHA'])), None)
-            col_pne = next((c for c, u in zip(df.columns, cols_upper) if any(k in u for k in ['PROFUNDIDAD', 'PNE', 'NE', 'NIVEL_ESTATICO'])), None)
-            if not col_anio or not col_pne:
-                return None, "No se identificaron columnas de años (ej. 2020, 2021) ni columnas de 'Año' y 'Profundidad_NE'."
-            rename_dict = {col_pozo: 'Pozo', col_lat: 'Latitud', col_lon: 'Longitud', col_anio: 'Año', col_pne: 'Profundidad_NE'}
-            if col_elev:
-                rename_dict[col_elev] = 'Elev.Terr'
-            df_largo = df.rename(columns=rename_dict)
-
-        if 'Elev.Terr' not in df_largo.columns:
-            df_largo['Elev.Terr'] = 0.0
-
-        df_largo['Clave'] = str(clave_acuifero).strip().zfill(4) if clave_acuifero else "0000"
-        df_largo['Acuifero'] = str(nombre_acuifero).strip() if nombre_acuifero else ""
-        df_largo['Latitud'] = pd.to_numeric(df_largo['Latitud'], errors='coerce')
-        df_largo['Longitud'] = pd.to_numeric(df_largo['Longitud'], errors='coerce')
-        df_largo['Elev.Terr'] = pd.to_numeric(df_largo['Elev.Terr'], errors='coerce').fillna(0.0)
-        df_largo['Año'] = pd.to_numeric(df_largo['Año'], errors='coerce')
-        df_largo['Profundidad_NE'] = pd.to_numeric(df_largo['Profundidad_NE'], errors='coerce')
-        df_largo['Carga_Hidraulica'] = df_largo['Elev.Terr'] - df_largo['Profundidad_NE']
-
-        df_largo = df_largo.dropna(subset=['Pozo', 'Latitud', 'Longitud', 'Año', 'Profundidad_NE'])
-        if df_largo.empty:
-            return None, "El archivo contiene datos pero ninguna fila con coordenadas y mediciones numéricas válidas."
-
-        return df_largo, None
-    except Exception as e:
-        return None, f"Error al procesar archivo: {str(e)}"
+from core.data_loader import (
+    CARPETA_DATOS,
+    DIRECTORIO_RAIZ,
+    cargar_catalogo,
+    limpiar_cache_disco_lru,
+    normalizar_clave,
+    obtener_datos_maestros_compartidos,
+)
+from core.maplibre_builder import (
+    MAPLIBRE_HEAD_ASSETS,
+    MAPLIBRE_BASE_CSS,
+    MAPLIBRE_JS_ESCAPE,
+    MAPLIBRE_PMTILES_RESOLVER_JS,
+    MAPLIBRE_FULLSCREEN_CTRL_JS,
+    MAPLIBRE_9_BASEMAPS_SOURCES_JS,
+    MAPLIBRE_9_BASEMAPS_LAYERS_JS,
+    MAPLIBRE_9_BASEMAPS_IDS_JS,
+    dumps_seguro,
+    json_seguro,
+    renderizar_html_iframe,
+)
+import datetime
+from core.pmtiles_server import obtener_url_pmtiles
+from core.puntos import detectar_columnas_puntos
+from core.piezo_kriging import (
+    _mascara_puntos_en_geometria,
+    evaluar_validacion_cruzada_loocv_core,
+    resolver_malla_kriging,
+)
+from core.piezo_kmz import (
+    empaquetar_shapefile_zip,
+    generar_geotiff_bytes,
+    generar_kmz_cobertura,
+    generar_kmz_dinamica_flujo,
+    generar_kmz_evolucion,
+    get_repda_uso_color,
+    render_imagen_evolucion_divergente,
+    render_imagen_isolineas,
+    render_imagen_isolineas_evolucion,
+    render_imagen_kriging,
+    render_imagen_vectores,
+)
+from core.piezo_word import generar_docx_dictamen_piezometrico
 
 
 def generar_propuesta_red_inicial(geom_acuifero, radio_km=8.0):
     import pyproj
-    from shapely.geometry import Point
-    from shapely.ops import transform
 
     if geom_acuifero is None or geom_acuifero.is_empty:
         return pd.DataFrame(), None
@@ -198,7 +107,7 @@ def generar_propuesta_red_inicial(geom_acuifero, radio_km=8.0):
     to_utm = pyproj.Transformer.from_crs('EPSG:4326', f'EPSG:{epsg_utm}', always_xy=True).transform
     to_wgs = pyproj.Transformer.from_crs(f'EPSG:{epsg_utm}', 'EPSG:4326', always_xy=True).transform
 
-    poly_utm = transform(to_utm, geom_acuifero)
+    poly_utm = _reproyectar_geometria_pyproj(geom_acuifero, to_utm)
     minx, miny, maxx, maxy = poly_utm.bounds
 
     paso_m = float(radio_km) * 1000.0 * 1.6
@@ -208,30 +117,39 @@ def generar_propuesta_red_inicial(geom_acuifero, radio_km=8.0):
     xs = np.arange(minx + paso_m / 2, maxx, paso_m)
     ys = np.arange(miny + paso_m / 2, maxy, paso_m)
 
+    grid_xx, grid_yy = np.meshgrid(xs, ys)
+    cand_pts = shapely.points(grid_xx.ravel(), grid_yy.ravel())
+    if len(cand_pts):
+        shapely.prepare(poly_utm)
+        mask_in = poly_utm.contains(cand_pts)
+        pts_in = cand_pts[mask_in]
+    else:
+        pts_in = np.array([], dtype=object)
+
     puntos_propuestos = []
-    idx = 1
-    for y in ys:
-        for x in xs:
-            pt = Point(x, y)
-            if poly_utm.contains(pt):
-                pt_wgs = transform(to_wgs, pt)
-                puntos_propuestos.append({
-                    'ID': f"PROP-{idx:02d}",
-                    'Longitud': round(float(pt_wgs.x), 5),
-                    'Latitud': round(float(pt_wgs.y), 5),
-                    'Area_Vacio_km2': round(math.pi * (float(radio_km) ** 2), 1),
-                    'Dist_Pozo_km': round(float(radio_km), 1),
-                    'Prioridad': 'Muy Alta' if (idx <= 3 or idx % 3 == 1) else 'Alta'
-                })
-                idx += 1
+    if len(pts_in):
+        in_x = np.array([p.x for p in pts_in], dtype=np.float64)
+        in_y = np.array([p.y for p in pts_in], dtype=np.float64)
+        wgs_lon, wgs_lat = to_wgs(in_x, in_y)
+        area_vacio = round(math.pi * (float(radio_km) ** 2), 1)
+        dist_p = round(float(radio_km), 1)
+        for idx, (lo, la) in enumerate(zip(wgs_lon, wgs_lat), start=1):
+            puntos_propuestos.append({
+                'ID': f"PROP-{idx:02d}",
+                'Longitud': round(float(lo), 5),
+                'Latitud': round(float(la), 5),
+                'Area_Vacio_km2': area_vacio,
+                'Dist_Pozo_km': dist_p,
+                'Prioridad': 'Muy Alta' if (idx <= 3 or idx % 3 == 1) else 'Alta'
+            })
 
     if not puntos_propuestos:
         pt_rep = poly_utm.representative_point()
-        pt_rep_wgs = transform(to_wgs, pt_rep)
+        rep_lon, rep_lat = to_wgs(float(pt_rep.x), float(pt_rep.y))
         puntos_propuestos.append({
             'ID': "PROP-01",
-            'Longitud': round(float(pt_rep_wgs.x), 5),
-            'Latitud': round(float(pt_rep_wgs.y), 5),
+            'Longitud': round(float(rep_lon), 5),
+            'Latitud': round(float(rep_lat), 5),
             'Area_Vacio_km2': round(float(poly_utm.area / 1e6), 1),
             'Dist_Pozo_km': 0.0,
             'Prioridad': 'Muy Alta'
@@ -243,7 +161,6 @@ def generar_propuesta_red_inicial(geom_acuifero, radio_km=8.0):
 # =======================================================
 # 🎨 1. CONFIGURACIÓN E INYECCIÓN DE ESTILOS
 # =======================================================
-st.set_page_config(layout="wide", page_title="Red Piezométrica", page_icon="📉")
 inyectar_css_oficial()
 banner_institucional()
 
@@ -447,7 +364,7 @@ st.caption("Validación Física: Evaluación espacial, temporal, modelación geo
 # =======================================================
 # 🏛️ 1.5 CARGA DE ESTILOS OFICIALES SGM
 # =======================================================
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
 def cargar_estilos_sgm_oficiales():
     carpeta_geo = DIRECTORIO_RAIZ / "data" / "geologia"
     ruta_json = carpeta_geo / "estilos_oficiales_sgm.json"
@@ -501,12 +418,15 @@ def resolver_color_oficial(clave_sgm, litologia, roca):
 # =======================================================
 # 🛰️ 2.15 MOTOR DE AUTODETECCIÓN ESPACIAL DE ACUÍFEROS
 # =======================================================
-gdf_m = cargar_datos_maestros()
+gdf_m = obtener_datos_maestros_compartidos()
 
 def auto_identificar_acuifero_por_coordenadas(lat, lon, gdf_consulta):
     try:
         val_lat = float(lat)
-        val_lon = -abs(float(lon))
+        raw_lon = float(lon)
+        if not (-90.0 <= val_lat <= 90.0 and -180.0 <= raw_lon <= 180.0):
+            return None
+        val_lon = -abs(raw_lon)
         pt_geom = Point(val_lon, val_lat)
         
         if gdf_consulta is None or gdf_consulta.empty:
@@ -538,7 +458,39 @@ def auto_identificar_acuifero_por_coordenadas(lat, lon, gdf_consulta):
 # =======================================================
 # 🏢 2.1.B CARGA E INTEGRACIÓN DE CONCESIONES REPDA (INCISO D)
 # =======================================================
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
+def _candado_repda_parquet() -> threading.Lock:
+    """Candado compartido para evitar corrupción si dos sesiones regeneran coordenadas_repda_sep25.parquet."""
+    return threading.Lock()
+
+
+def _asegurar_repda_sep25_parquet():
+    """Devuelve la ruta de coordenadas_repda_sep25.parquet, regenerándolo de forma atómica bajo lock."""
+    ruta_pq = CARPETA_DATOS / "coordenadas_repda_sep25.parquet"
+    ruta_xlsx = CARPETA_DATOS / "coordenadas_repda_sep25.xlsx"
+    if ruta_xlsx.exists():
+        necesita_regen = (not ruta_pq.exists()) or (ruta_xlsx.stat().st_mtime > ruta_pq.stat().st_mtime)
+        if necesita_regen:
+            with _candado_repda_parquet():
+                if (not ruta_pq.exists()) or (ruta_xlsx.stat().st_mtime > ruta_pq.stat().st_mtime):
+                    ruta_tmp = None
+                    try:
+                        df_all = pd.read_excel(ruta_xlsx)
+                        ruta_tmp = ruta_pq.with_suffix(f".tmp_{os.getpid()}_{threading.get_ident()}.parquet")
+                        df_all.to_parquet(ruta_tmp, index=False, engine="pyarrow", compression="snappy")
+                        os.replace(ruta_tmp, ruta_pq)
+                    except Exception:
+                        pass
+                    finally:
+                        if ruta_tmp is not None and ruta_tmp.exists():
+                            try:
+                                ruta_tmp.unlink()
+                            except OSError:
+                                pass
+    return str(ruta_pq)
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=3600)
 def cargar_resumen_repda(clave_acuifero):
     """
     Carga el balance de derechos de extracción de aguas subterráneas (REPDA oficial CONAGUA)
@@ -546,12 +498,13 @@ def cargar_resumen_repda(clave_acuifero):
     """
     if not clave_acuifero:
         return None
-    try:
-        cve_str = str(clave_acuifero).strip()
-        cve_str4 = cve_str.zfill(4)
-        cve_int = int(cve_str)
-    except Exception:
+    cve_str4 = normalizar_clave(clave_acuifero)
+    if not cve_str4:
         return None
+    try:
+        cve_int = int(cve_str4)
+    except ValueError:
+        cve_int = 0
 
     resumen = {
         "clave": cve_str4,
@@ -565,7 +518,7 @@ def cargar_resumen_repda(clave_acuifero):
         "conteo_usos": {}
     }
 
-    ruta_repda = os.path.join("data", "REPDA.xlsx")
+    ruta_repda = str(CARPETA_DATOS / "REPDA.xlsx")
     if os.path.exists(ruta_repda):
         try:
             df_repda = pd.read_excel(ruta_repda)
@@ -603,14 +556,7 @@ def cargar_resumen_repda(clave_acuifero):
             pass
 
     # Conteo de aprovechamientos (prioriza coordenadas_repda_sep25.parquet, fallback a Aprovechamientos.parquet)
-    ruta_sep25_pq = os.path.join("data", "coordenadas_repda_sep25.parquet")
-    ruta_sep25_xlsx = os.path.join("data", "coordenadas_repda_sep25.xlsx")
-    if os.path.exists(ruta_sep25_xlsx) and (not os.path.exists(ruta_sep25_pq) or os.path.getmtime(ruta_sep25_xlsx) > os.path.getmtime(ruta_sep25_pq)):
-        try:
-            df_all = pd.read_excel(ruta_sep25_xlsx)
-            df_all.to_parquet(ruta_sep25_pq, index=False, engine="pyarrow", compression="snappy")
-        except Exception:
-            pass
+    ruta_sep25_pq = _asegurar_repda_sep25_parquet()
 
     aprov_cargados = False
     if os.path.exists(ruta_sep25_pq) and cve_int > 0:
@@ -626,10 +572,10 @@ def cargar_resumen_repda(clave_acuifero):
             pass
 
     if not aprov_cargados:
-        ruta_aprov = os.path.join("data", "Aprovechamientos.parquet")
+        ruta_aprov = str(CARPETA_DATOS / "Aprovechamientos.parquet")
         if os.path.exists(ruta_aprov):
             try:
-                df_aprov = pd.read_parquet(ruta_aprov)
+                df_aprov = pd.read_parquet(ruta_aprov, columns=['Cve_Acuif', 'Uso'])
                 sub_ap = df_aprov[df_aprov['Cve_Acuif'].astype(str).str.strip().str.zfill(4) == cve_str4]
                 if sub_ap.empty:
                     sub_ap = df_aprov[df_aprov['Cve_Acuif'].astype(str).str.strip() == str(cve_int)]
@@ -640,18 +586,6 @@ def cargar_resumen_repda(clave_acuifero):
                 pass
 
     return resumen
-
-
-def get_repda_uso_color(uso_str):
-    u = str(uso_str).upper()
-    if 'AGR' in u: return '#16a34a'
-    if 'URB' in u or 'PUBL' in u: return '#2563eb'
-    if 'IND' in u: return '#d97706'
-    if 'SERV' in u or 'COMER' in u: return '#9333ea'
-    if 'DOM' in u: return '#06b6d4'
-    if 'DIF' in u or 'MULT' in u: return '#ec4899'
-    if 'PEC' in u: return '#84cc16'
-    return '#64748b'
 
 
 def cargar_concesiones_repda_puntos(clave_acuifero, custom_df=None):
@@ -669,17 +603,7 @@ def cargar_concesiones_repda_puntos(clave_acuifero, custom_df=None):
         except Exception:
             cve_int = 0
 
-        ruta_pq = os.path.join("data", "coordenadas_repda_sep25.parquet")
-        ruta_xlsx = os.path.join("data", "coordenadas_repda_sep25.xlsx")
-
-        # Caching automático de coordenadas_repda_sep25.xlsx a parquet para lectura en milisegundos
-        if os.path.exists(ruta_xlsx):
-            if not os.path.exists(ruta_pq) or os.path.getmtime(ruta_xlsx) > os.path.getmtime(ruta_pq):
-                try:
-                    df_all = pd.read_excel(ruta_xlsx)
-                    df_all.to_parquet(ruta_pq, index=False, engine="pyarrow", compression="snappy")
-                except Exception:
-                    pass
+        ruta_pq = _asegurar_repda_sep25_parquet()
 
         if os.path.exists(ruta_pq) and cve_int > 0:
             try:
@@ -688,7 +612,7 @@ def cargar_concesiones_repda_puntos(clave_acuifero, custom_df=None):
                 df_raw = None
 
         if df_raw is None or df_raw.empty:
-            ruta_core = os.path.join("core", "pozos_consolidados.xlsx")
+            ruta_core = str(DIRECTORIO_RAIZ / "core" / "pozos_consolidados.xlsx")
             if os.path.exists(ruta_core):
                 try:
                     df_pc = pd.read_excel(ruta_core, sheet_name="REPDA_CONAGUA")
@@ -732,7 +656,14 @@ def cargar_concesiones_repda_puntos(clave_acuifero, custom_df=None):
             lon = float(row[col_lon])
         except Exception:
             continue
-        if np.isnan(lat) or np.isnan(lon) or lat == 0.0 or lon == 0.0:
+        if (
+            not math.isfinite(lat)
+            or not math.isfinite(lon)
+            or lat == 0.0
+            or lon == 0.0
+            or not (-90.0 <= lat <= 90.0)
+            or not (-180.0 <= lon <= 180.0)
+        ):
             continue
         if abs(lon) > 80:
             lon = -abs(lon)
@@ -771,7 +702,7 @@ def cargar_concesiones_repda_puntos(clave_acuifero, custom_df=None):
         })
 
     df_puntos = pd.DataFrame(recs)
-    geojson_str = json.dumps({"type": "FeatureCollection", "features": features})
+    geojson_str = dumps_seguro({"type": "FeatureCollection", "features": features})
     tiene_puntos = len(features) > 0
     return df_puntos, geojson_str, tiene_puntos
 
@@ -782,6 +713,48 @@ if "marcadores_piezo" not in st.session_state:
     st.session_state["marcadores_piezo"] = []
 if "csv_uploader_key_piezo" not in st.session_state:
     st.session_state["csv_uploader_key_piezo"] = 0
+
+
+_RE_CSV_NUM_NEG = re.compile(r"^\s*-\d+(?:[.,]\d+)?\s*$")
+
+
+def _sanear_df_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Neutraliza CSV Formula Injection (=, +, -, @, tab, CR) en columnas de texto sin alterar números."""
+    if df is None or df.empty:
+        return df
+    df_out = df.copy()
+    for col in df_out.select_dtypes(include=["object", "string"]).columns:
+        df_out[col] = df_out[col].map(
+            lambda v: ("'" + v)
+            if isinstance(v, str) and v and v[0] in ("=", "+", "-", "@", "\t", "\r") and not (v[0] == "-" and _RE_CSV_NUM_NEG.match(v))
+            else v
+        )
+    return df_out
+
+
+def _limpiar_estado_acuifero_piezo(conservar_puntos=False):
+    """Limpia polígono personalizado, caches de cobertura/ΔV/Word y marcadores al cambiar de acuífero."""
+    st.session_state["poligono_personalizado"] = None
+    st.session_state["poly_uploader_key"] = st.session_state.get("poly_uploader_key", 0) + 1
+    for _k in list(st.session_state.keys()):
+        if _k.startswith(("res_cob_", "res_dv_", "doc_listo_piezo_", "doc_listo_firma_")):
+            del st.session_state[_k]
+    if not conservar_puntos:
+        st.session_state["marcadores_piezo"] = []
+        st.session_state["csv_uploader_key_piezo"] = st.session_state.get("csv_uploader_key_piezo", 0) + 1
+
+
+def _guardar_loocv_lru(clave_ctx, resultado, max_items=10):
+    """Guarda resultados LOOCV en session_state manteniendo un máximo LRU de entradas."""
+    cache = st.session_state.get("loocv_resultados")
+    if not isinstance(cache, dict):
+        cache = {}
+    cache.pop(clave_ctx, None)
+    cache[clave_ctx] = resultado
+    while len(cache) > max_items:
+        oldest_key = next(iter(cache))
+        del cache[oldest_key]
+    st.session_state["loocv_resultados"] = cache
 
 @st.fragment
 def renderizar_controles_puntos_piezo():
@@ -795,26 +768,31 @@ def renderizar_controles_puntos_piezo():
             lat = c1.number_input("Latitud (N):", value=0.0, format="%.5f")
             lon = c2.number_input("Longitud (W):", value=0.0, format="%.5f")
             
-            submit_manual = st.form_submit_button("➕ Agregar", type="primary", use_container_width=True)
+            submit_manual = st.form_submit_button("➕ Agregar", type="primary", width="stretch")
             
             if submit_manual:
                 if lat != 0.0 and lon != 0.0:
-                    lon_final = -abs(float(lon))
-                    st.session_state["marcadores_piezo"].append({
-                        "lat": float(lat), "lon": lon_final,
-                        "nombre": nom.strip() if nom.strip() else f"Punto Manual {len(st.session_state['marcadores_piezo'])+1}",
-                        "tipo": tipo,
-                        "atributos": {},
-                        "fuente": "manual"
-                    })
-                    
-                    acuifero_detectado = auto_identificar_acuifero_por_coordenadas(lat, lon_final, gdf_m)
-                    if acuifero_detectado:
-                        st.session_state["clave_piezo"] = acuifero_detectado["clave"]
-                        st.session_state["nombre_piezo"] = acuifero_detectado["nombre"]
-                        st.session_state["area_total_piezo"] = acuifero_detectado["area"]
-                        st.session_state["piezo_sel_edo"] = acuifero_detectado["estado"]
-                        st.session_state["piezo_sel_clv"] = f"{acuifero_detectado['clave']} - {acuifero_detectado['nombre']}"
+                    if not (-90.0 <= float(lat) <= 90.0 and -180.0 <= float(lon) <= 180.0):
+                        st.error("❌ Coordenadas fuera de rango geográfico WGS84 (-90..90 lat, -180..180 lon). Verifique que no estén en metros UTM.")
+                    else:
+                        lon_final = -abs(float(lon))
+                        st.session_state["marcadores_piezo"].append({
+                            "lat": float(lat), "lon": lon_final,
+                            "nombre": nom.strip() if nom.strip() else f"Punto Manual {len(st.session_state['marcadores_piezo'])+1}",
+                            "tipo": tipo,
+                            "atributos": {},
+                            "fuente": "manual"
+                        })
+                        
+                        acuifero_detectado = auto_identificar_acuifero_por_coordenadas(lat, lon_final, gdf_m)
+                        if acuifero_detectado:
+                            if acuifero_detectado["clave"] != st.session_state.get("clave_piezo"):
+                                _limpiar_estado_acuifero_piezo(conservar_puntos=True)
+                            st.session_state["clave_piezo"] = acuifero_detectado["clave"]
+                            st.session_state["nombre_piezo"] = acuifero_detectado["nombre"]
+                            st.session_state["area_total_piezo"] = acuifero_detectado["area"]
+                            st.session_state["piezo_sel_edo"] = acuifero_detectado["estado"]
+                            st.session_state["piezo_sel_clv"] = f"{acuifero_detectado['clave']} - {acuifero_detectado['nombre']}"
                         st.session_state["puntos_recien_cargados"] = True
 
                     try:
@@ -824,7 +802,7 @@ def renderizar_controles_puntos_piezo():
                 else:
                     st.warning("Ingresa coordenadas válidas distintas de 0.00000.")
 
-        if st.button("🧹 Limpiar Todos los Puntos", use_container_width=True, type="secondary", key="btn_limpiar_manual_piezo"):
+        if st.button("🧹 Limpiar Todos los Puntos", width="stretch", type="secondary", key="btn_limpiar_manual_piezo"):
             st.session_state["marcadores_piezo"] = []
             st.session_state["csv_uploader_key_piezo"] = st.session_state.get("csv_uploader_key_piezo", 0) + 1
             try:
@@ -839,7 +817,7 @@ def renderizar_controles_puntos_piezo():
         archivo_csv = st.file_uploader("Subir CSV", type=['csv'], key=up_key, label_visibility="collapsed")
         
         c_csv1, c_csv2 = st.columns(2)
-        if c_csv2.button("🧹 Limpiar", use_container_width=True, type="secondary", key="btn_limpiar_csv_piezo"):
+        if c_csv2.button("🧹 Limpiar", width="stretch", type="secondary", key="btn_limpiar_csv_piezo"):
             st.session_state["marcadores_piezo"] = []
             st.session_state["csv_uploader_key_piezo"] = st.session_state.get("csv_uploader_key_piezo", 0) + 1
             try:
@@ -849,6 +827,9 @@ def renderizar_controles_puntos_piezo():
         
         if archivo_csv is not None:
             try:
+                if (getattr(archivo_csv, "size", 0) or 0) > 30 * 1024 * 1024:
+                    st.error("❌ El archivo CSV supera el límite permitido de 30 MB.")
+                    st.stop()
                 archivo_csv.seek(0)
                 try:
                     df_pts = pd.read_csv(archivo_csv, sep=None, engine='python', encoding='utf-8-sig')
@@ -859,12 +840,16 @@ def renderizar_controles_puntos_piezo():
                 df_pts.columns = df_pts.columns.astype(str).str.strip()
                 cols = df_pts.columns.tolist()
                 cols_upper = [c.upper() for c in cols]
-                
-                idx_lat = next((i for i, c in enumerate(cols_upper) if any(k in c for k in ['LATITUD', 'LAT', 'Y', 'NORTE'])), 0)
-                idx_lon = next((i for i, c in enumerate(cols_upper) if any(k in c for k in ['LONGITUD', 'LON', 'LONG', 'X', 'OESTE'])), 0)
-                idx_infra = next((i for i, c in enumerate(cols_upper) if any(k in c for k in ['INFRAESTRUCTURA', 'INFRA', 'TIPO', 'CATEGORIA'])), None)
-                idx_nom = next((i for i, c in enumerate(cols_upper) if any(k in c for k in ['NOMBRE/SITIO', 'NOMBRE', 'SITIO', 'NOM', 'ID', 'ESTACION'])), None)
-                idx_color = next((i for i, c in enumerate(cols_upper) if any(k in c for k in ['COLOR', 'HEX'])), None)
+                _det = detectar_columnas_puntos(cols)
+                idx_lat = cols.index(_det["lat"]) if _det["lat"] in cols else 0
+                idx_lon = cols.index(_det["lon"]) if _det["lon"] in cols else 0
+                idx_infra = cols.index(_det["tipo"]) if _det["tipo"] in cols else None
+                idx_nom = (
+                    cols.index(_det["nombre"])
+                    if _det["nombre"] in cols
+                    else next((i for i, c in enumerate(cols_upper) if c in ('ID', 'ESTACION', 'POZO', 'CLAVE')), None)
+                )
+                idx_color = cols.index(_det["color"]) if _det["color"] in cols else None
                 
                 with st.form(key="form_csv_piezo"):
                     col_lat = st.selectbox("Columna Latitud:", cols, index=idx_lat)
@@ -877,17 +862,24 @@ def renderizar_controles_puntos_piezo():
                     
                     cols_popup = st.multiselect("Columnas para el Popup:", cols)
                     
-                    submit_csv = st.form_submit_button("🚀 Cargar Puntos CSV", type="primary", use_container_width=True)
+                    submit_csv = st.form_submit_button("🚀 Cargar Puntos CSV", type="primary", width="stretch")
                     
                     if submit_csv:
+                        if len(df_pts) > 10000:
+                            st.warning("⚠️ El archivo CSV supera 10,000 filas; se cargarán únicamente los primeros 10,000 registros.")
+                            df_pts = df_pts.head(10000)
                         nuevos = []
                         acuifero_detectado = None
+                        omitidas_wgs84 = 0
                         
                         for _, row in df_pts.iterrows():
                             try:
                                 lat_v = pd.to_numeric(str(row[col_lat]).replace(',', '.').strip(), errors='coerce')
                                 lon_v = pd.to_numeric(str(row[col_lon]).replace(',', '.').strip(), errors='coerce')
                                 if pd.notna(lat_v) and pd.notna(lon_v):
+                                    if not (-90.0 <= float(lat_v) <= 90.0 and -180.0 <= float(lon_v) <= 180.0):
+                                        omitidas_wgs84 += 1
+                                        continue
                                     infra_val = str(row[col_infra]).strip() if col_infra != "(Ninguna)" and pd.notna(row[col_infra]) else "Pozo existente"
                                     nom_v = str(row[col_nom]).strip() if col_nom != "(Ninguna)" and pd.notna(row[col_nom]) else infra_val
                                     color_val = str(row[col_color]).strip() if col_color != "(Ninguna)" and pd.notna(row[col_color]) else None
@@ -907,10 +899,14 @@ def renderizar_controles_puntos_piezo():
                             except Exception:
                                 pass
                             
+                        if omitidas_wgs84 > 0:
+                            st.warning(f"⚠️ Se omitieron {omitidas_wgs84} filas con coordenadas fuera de rango WGS84 (-90..90 lat, -180..180 lon).")
                         if nuevos:
                             st.session_state["puntos_recien_cargados"] = True
                             st.session_state["marcadores_piezo"].extend(nuevos)
                             if acuifero_detectado:
+                                if acuifero_detectado["clave"] != st.session_state.get("clave_piezo"):
+                                    _limpiar_estado_acuifero_piezo(conservar_puntos=True)
                                 st.session_state["clave_piezo"] = acuifero_detectado["clave"]
                                 st.session_state["nombre_piezo"] = acuifero_detectado["nombre"]
                                 st.session_state["area_total_piezo"] = acuifero_detectado["area"]
@@ -928,7 +924,7 @@ def renderizar_controles_puntos_piezo():
             except Exception as e:
                 st.error(f"Error procesando CSV: {e}")
         else:
-            c_csv1.button("🚀 Cargar", use_container_width=True, type="primary", disabled=True, key="btn_cargar_csv_dis_piezo")
+            c_csv1.button("🚀 Cargar", width="stretch", type="primary", disabled=True, key="btn_cargar_csv_dis_piezo")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📍 Puntos de Referencia / Pozos")
@@ -938,33 +934,46 @@ with st.sidebar:
     renderizar_controles_puntos_piezo()
     if len(st.session_state["marcadores_piezo"]) > 0:
         st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
-        df_descarga = pd.DataFrame(st.session_state["marcadores_piezo"])
-        if not df_descarga.empty:
+        def _construir_csv_marcadores_piezo(_marcadores=list(st.session_state["marcadores_piezo"])):
+            df_descarga = pd.DataFrame(_marcadores)
+            if df_descarga.empty:
+                return b""
             if 'atributos' in df_descarga.columns:
                 df_attrs = pd.json_normalize(df_descarga['atributos'])
                 df_descarga = pd.concat([df_descarga.drop(columns=['atributos']), df_attrs], axis=1)
             df_descarga = df_descarga.rename(columns={"tipo": "Infraestructura", "nombre": "Nombre", "lat": "Latitud", "lon": "Longitud"})
             cols_to_keep = ["Infraestructura", "Nombre", "Latitud", "Longitud"] + [c for c in df_descarga.columns if c not in ["Infraestructura", "Nombre", "Latitud", "Longitud", "fuente", "color_hex"]]
-            csv_data = df_descarga[cols_to_keep].to_csv(index=False).encode('utf-8-sig')
-            
-            st.markdown(generar_enlace_descarga(csv_data, "puntos_piezometria.csv", "text/csv", "⬇️ Descargar Puntos (CSV)"), unsafe_allow_html=True)
+            return _sanear_df_csv(df_descarga[cols_to_keep]).to_csv(index=False).encode('utf-8-sig')
+
+        st.download_button(
+            label="⬇️ Descargar Puntos (CSV)",
+            data=_construir_csv_marcadores_piezo,
+            file_name="puntos_piezometria.csv",
+            mime="text/csv",
+            width="stretch",
+            on_click="ignore",
+            key="dl_sidebar_puntos_piezo_csv",
+        )
 
     with st.sidebar.expander("🏢 Concesiones REPDA (Extracciones)", expanded=False):
         st.markdown("""<div style="font-size: 11px; color: #475569; margin-bottom: 6px;">Superposición oficial de derechos de extracción de aguas subterráneas (Causa vs Efecto).<br><b style="color:#166534;">Fuente base:</b> coordenadas_repda_sep25.xlsx</div>""", unsafe_allow_html=True)
         subir_repda = st.file_uploader("Cargar concesiones locales (CSV/Excel):", type=["csv", "xlsx", "xls"], key="uploader_repda_side")
         if subir_repda is not None:
             try:
-                if subir_repda.name.endswith(".csv"):
-                    df_sub_rep = pd.read_csv(subir_repda, encoding="latin1")
+                if (getattr(subir_repda, "size", 0) or 0) > 30 * 1024 * 1024:
+                    st.error("❌ El archivo de concesiones REPDA supera el límite permitido de 30 MB.")
                 else:
-                    df_sub_rep = pd.read_excel(subir_repda)
-                st.session_state["repda_custom_df"] = df_sub_rep
-                st.success(f"✅ Cargadas {len(df_sub_rep)} captaciones")
+                    if subir_repda.name.endswith(".csv"):
+                        df_sub_rep = pd.read_csv(subir_repda, encoding="latin1")
+                    else:
+                        df_sub_rep = pd.read_excel(subir_repda)
+                    st.session_state["repda_custom_df"] = df_sub_rep
+                    st.success(f"✅ Cargadas {len(df_sub_rep)} captaciones")
             except Exception as e:
                 st.error(f"Error procesando archivo: {e}")
         elif "repda_custom_df" in st.session_state:
             st.info(f"📂 Archivo activo: {len(st.session_state['repda_custom_df'])} registros")
-            if st.button("🗑️ Restablecer a oficial CONAGUA", use_container_width=True, key="btn_reset_repda"):
+            if st.button("🗑️ Restablecer a oficial CONAGUA", width="stretch", key="btn_reset_repda"):
                 del st.session_state["repda_custom_df"]
                 st.rerun()
 
@@ -1000,13 +1009,12 @@ with st.expander("📍 Búsqueda de Acuífero en Catálogo Oficial", expanded=ab
                     st.session_state["clave_piezo"] = str(datos_acu["CLAVE_SIGM"])
                     st.session_state["nombre_piezo"] = str(datos_acu["ACUÍFERO"])
                     st.session_state["area_total_piezo"] = round(float(datos_acu["AREA_KM2"]), 1)
-                    
-                    # 🛡️ PROTECCIÓN: Solo limpiar si el cambio vino de selección manual en el buscador
-                    if not st.session_state.get("puntos_recien_cargados", False):
-                        st.session_state["marcadores_piezo"] = []
-                        st.session_state["csv_uploader_key_piezo"] = st.session_state.get("csv_uploader_key_piezo", 0) + 1
+
+                    # 🛡️ PROTECCIÓN: Limpiar estado del acuífero previo; conservar puntos solo si llegaron de carga activa
+                    conservar_pts = bool(st.session_state.get("puntos_recien_cargados", False))
+                    _limpiar_estado_acuifero_piezo(conservar_puntos=conservar_pts)
                     st.session_state["puntos_recien_cargados"] = False
-                    
+
                     clave_actual = st.session_state["clave_piezo"]
                     nombre_actual = st.session_state["nombre_piezo"]
                     area_actual = st.session_state["area_total_piezo"]
@@ -1020,8 +1028,8 @@ if not clave_actual or not nombre_actual:
 # Banner Ejecutivo del Acuífero
 with st.container(border=True):
     col_b1, col_b2, col_b3 = st.columns([1, 2, 1])
-    col_b1.markdown(f"<p style='font-size:12px; color:#64748B; margin:0;'>CLAVE OFICIAL</p><h4 style='color:#691C32; margin:0;'>{clave_actual}</h4>", unsafe_allow_html=True)
-    col_b2.markdown(f"<p style='font-size:12px; color:#64748B; margin:0;'>ACUÍFERO EVALUADO</p><h4 style='color:#691C32; margin:0;'>{nombre_actual}</h4>", unsafe_allow_html=True)
+    col_b1.markdown(f"<p style='font-size:12px; color:#64748B; margin:0;'>CLAVE OFICIAL</p><h4 style='color:#691C32; margin:0;'>{html.escape(str(clave_actual))}</h4>", unsafe_allow_html=True)
+    col_b2.markdown(f"<p style='font-size:12px; color:#64748B; margin:0;'>ACUÍFERO EVALUADO</p><h4 style='color:#691C32; margin:0;'>{html.escape(str(nombre_actual))}</h4>", unsafe_allow_html=True)
     col_b3.markdown(f"<p style='font-size:12px; color:#64748B; margin:0;'>SUPERFICIE</p><h4 style='color:#691C32; margin:0;'>{float(area_actual):,.1f} km²</h4>", unsafe_allow_html=True)
 
 st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
@@ -1029,7 +1037,7 @@ st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 # =======================================================
 # 💾 4. CARGA Y TRANSFORMACIÓN DE BASE DE DATOS
 # =======================================================
-@st.cache_data(show_spinner="Procesando serie de tiempo piezométrica nacional...")
+@st.cache_data(show_spinner="Procesando serie de tiempo piezométrica nacional...", max_entries=2, ttl=3600)
 def cargar_piezometria():
     archivos_candidatos = list(CARPETA_DATOS.glob("Mediciones*.csv"))
     if not archivos_candidatos:
@@ -1056,17 +1064,22 @@ def cargar_piezometria():
     
     lista_acuiferos_crudos = df[col_ac].dropna().unique().tolist() if col_ac in df.columns else []
     
-    renombre_anios = {}
+    anios_por_col = {}
     for col in df.columns:
         match = re.search(r'(19\d{2}|20\d{2})', str(col))
         if match:
-            renombre_anios[col] = match.group(1)
-            
-    df = df.rename(columns=renombre_anios)
-    columnas_anios_limpias = list(renombre_anios.values())
-    
+            anios_por_col.setdefault(match.group(1), []).append(col)
+
+    columnas_anios_limpias = []
+    for anio_k, cols_k in anios_por_col.items():
+        if len(cols_k) == 1:
+            df = df.rename(columns={cols_k[0]: anio_k})
+        else:
+            df[anio_k] = df[cols_k].apply(pd.to_numeric, errors='coerce').mean(axis=1)
+        columnas_anios_limpias.append(anio_k)
+
     id_vars_seguras = [c for c in [col_cve, col_pozo, col_edo, col_ac, col_elev, col_lat, col_lon] if c is not None and c in df.columns]
-    val_vars_seguras = [c for c in columnas_anios_limpias if c in df.columns]
+    val_vars_seguras = [c for c in dict.fromkeys(columnas_anios_limpias) if c in df.columns]
     
     df_largo = df.melt(id_vars=id_vars_seguras, value_vars=val_vars_seguras, var_name='Año', value_name='Profundidad_NE')
     
@@ -1096,62 +1109,26 @@ if df_crudo is None or df_largo is None:
     st.stop()
 
 # =======================================================
-# 🗺️ 5. POLÍGONO OFICIAL DEL ACUÍFERO
-# =======================================================
-@st.cache_resource(show_spinner=False)
-def obtener_poligono_oficial(clave):
-    try:
-        gdf = cargar_datos_maestros()
-        if gdf is not None and not gdf.empty:
-            cve_str = str(clave).strip().zfill(4)
-            col_cve = next((c for c in ['CLV_ACUI', 'CLAVE_SIGM', 'CLAVE'] if c in gdf.columns), gdf.columns[0])
-            coincidencias = gdf[gdf[col_cve].astype(str).str.zfill(4) == cve_str]
-            if not coincidencias.empty:
-                return coincidencias.iloc[0].geometry
-    except Exception:
-        pass
-    return None
-
-poligono_oficial_geom = obtener_poligono_oficial(clave_actual)
-
-# =======================================================
-# 🔍 4.1 FILTRADO Y COMPROBACIÓN DE DATOS (OFICIAL O LOCAL)
+# 🔍 4.1 FILTRADO Y COMPROBACIÓN DE DATOS OFICIALES
 # =======================================================
 clave_limpia_global = str(clave_actual).strip().zfill(4)
-key_local = f"piezo_local_{clave_limpia_global}"
-
 df_ac_completo = pd.DataFrame()
-es_dato_local = False
 
-if key_local in st.session_state and st.session_state[key_local] is not None and not st.session_state[key_local].empty:
-    df_ac_completo = st.session_state[key_local].copy()
-    es_dato_local = True
+if 'Clave' in df_largo.columns:
+    df_ac_completo = df_largo[df_largo['Clave'] == clave_limpia_global].copy()
 else:
-    if 'Clave' in df_largo.columns:
-        df_ac_completo = df_largo[df_largo['Clave'] == clave_limpia_global].copy()
-    else:
-        def normalizar(texto):
-            if pd.isna(texto) or not texto: return ""
-            t = str(texto).upper().strip()
-            t = ''.join(c for c in unicodedata.normalize('NFD', t) if unicodedata.category(c) != 'Mn')
-            t = re.sub(r'[^A-Z0-9\s]', '', t)
-            return re.sub(r'\s+', ' ', t)
+    def normalizar(texto):
+        if pd.isna(texto) or not texto: return ""
+        t = str(texto).upper().strip()
+        t = ''.join(c for c in unicodedata.normalize('NFD', t) if unicodedata.category(c) != 'Mn')
+        t = re.sub(r'[^A-Z0-9\s]', '', t)
+        return re.sub(r'\s+', ' ', t)
 
-        nombre_limpio_global = normalizar(nombre_actual)
-        df_largo['Ac_Norm'] = df_largo['Acuifero'].apply(normalizar)
-        df_ac_completo = df_largo[df_largo['Ac_Norm'] == nombre_limpio_global].copy()
+    nombre_limpio_global = normalizar(nombre_actual)
+    ac_norm_series = df_largo['Acuifero'].apply(normalizar)
+    df_ac_completo = df_largo[ac_norm_series == nombre_limpio_global].copy()
 
 df_ac = df_ac_completo.dropna(subset=['Profundidad_NE', 'Año']).copy() if not df_ac_completo.empty else pd.DataFrame()
-
-# Si es dato local, mostrar banner informativo con opción de restaurar
-if es_dato_local and not df_ac.empty:
-    col_loc1, col_loc2 = st.columns([4, 1])
-    with col_loc1:
-        st.success(f"📂 **Modo Datos Locales Activo:** Se están utilizando las mediciones de campo cargadas por el usuario ({len(df_ac['Pozo'].unique())} pozos activos).")
-    with col_loc2:
-        if st.button("🗑️ Descartar datos locales", key="btn_reset_local_piezo", use_container_width=True):
-            del st.session_state[key_local]
-            st.rerun()
 
 pozos_disponibles = sorted(df_ac['Pozo'].astype(str).unique().tolist()) if not df_ac.empty else []
 
@@ -1176,12 +1153,12 @@ def obtener_red_sincronizada(df_ac_completo, anio_objetivo, var_nombre='Carga_Hi
         lon = float(df_pz.iloc[0]['Longitud'])
         elev = float(df_pz.iloc[0]['Elev.Terr']) if ('Elev.Terr' in df_pz.columns and pd.notna(df_pz.iloc[0]['Elev.Terr'])) else np.nan
         
-        # 1. Comprobar si existe medición exacta en anio_objetivo
+        # 1. Comprobar si existe medición exacta en anio_objetivo (promediando mediciones estacionales del mismo año)
         df_exacto = df_pz[df_pz['Año'] == anio_objetivo].dropna(subset=[var_nombre])
         if not df_exacto.empty:
-            val = float(df_exacto.iloc[0][var_nombre])
-            pne = float(df_exacto.iloc[0]['Profundidad_NE']) if ('Profundidad_NE' in df_exacto.columns and pd.notna(df_exacto.iloc[0]['Profundidad_NE'])) else np.nan
-            ch = float(df_exacto.iloc[0]['Carga_Hidraulica']) if ('Carga_Hidraulica' in df_exacto.columns and pd.notna(df_exacto.iloc[0]['Carga_Hidraulica'])) else np.nan
+            val = float(df_exacto[var_nombre].mean())
+            pne = float(df_exacto['Profundidad_NE'].mean()) if ('Profundidad_NE' in df_exacto.columns and df_exacto['Profundidad_NE'].notna().any()) else np.nan
+            ch = float(df_exacto['Carga_Hidraulica'].mean()) if ('Carga_Hidraulica' in df_exacto.columns and df_exacto['Carga_Hidraulica'].notna().any()) else np.nan
             filas_sincronizadas.append({
                 'Pozo': pz,
                 'Latitud': lat,
@@ -1200,13 +1177,16 @@ def obtener_red_sincronizada(df_ac_completo, anio_objetivo, var_nombre='Carga_Hi
         if modo == "estricto":
             continue
             
-        # 2. Si el modo es interpolado, verificar si se puede interpolar o proyectar
-        df_validos = df_pz.dropna(subset=['Año', var_nombre])
-        if len(df_validos) < 1:
+        # 2. Si el modo es interpolado, verificar si se puede interpolar o proyectar sobre medias anuales únicas
+        df_validos = df_pz.dropna(subset=['Año', var_nombre]).copy()
+        df_validos['Año'] = pd.to_numeric(df_validos['Año'], errors='coerce')
+        df_validos[var_nombre] = pd.to_numeric(df_validos[var_nombre], errors='coerce')
+        df_validos = df_validos.dropna(subset=['Año', var_nombre])
+        if df_validos.empty:
             continue
-            
-        anios = df_validos['Año'].values
-        vals = df_validos[var_nombre].values
+        df_anual = df_validos.groupby('Año', as_index=False)[var_nombre].mean().sort_values('Año')
+        anios = df_anual['Año'].values.astype(float)
+        vals = df_anual[var_nombre].values.astype(float)
         min_a, max_a = int(anios.min()), int(anios.max())
         
         # A. Interpolación entre dos años existentes
@@ -1228,7 +1208,7 @@ def obtener_red_sincronizada(df_ac_completo, anio_objetivo, var_nombre='Carga_Hi
             })
         # B. Proyección temporal hacia adelante o hacia atrás si está dentro de la ventana de tolerancia
         elif abs(anio_objetivo - max_a) <= ventana_tolerancia or abs(anio_objetivo - min_a) <= ventana_tolerancia:
-            if len(df_validos) >= 2:
+            if len(anios) >= 2 and np.var(anios) > 0:
                 z_coef = np.polyfit(anios, vals, 1)
                 val_proy = float(np.polyval(z_coef, anio_objetivo))
             else:
@@ -1260,7 +1240,7 @@ def obtener_red_sincronizada(df_ac_completo, anio_objetivo, var_nombre='Carga_Hi
 @st.cache_resource(show_spinner=False)
 def obtener_poligono_oficial(clave):
     try:
-        gdf = cargar_datos_maestros()
+        gdf = obtener_datos_maestros_compartidos()
         if gdf is not None and not gdf.empty:
             cve_str = str(clave).strip().zfill(4)
             col_cve = next((c for c in ['CLV_ACUI', 'CLAVE_SIGM', 'CLAVE'] if c in gdf.columns), gdf.columns[0])
@@ -1273,13 +1253,126 @@ def obtener_poligono_oficial(clave):
 
 poligono_oficial_geom = obtener_poligono_oficial(clave_actual)
 
-@st.cache_data(show_spinner=False)
-def preparar_geologia_vectorial(clave_ac, _geom_acuifero):
+def _row_groups_intersectan_bbox_piezo(pf, bounds_4):
+    """Usa estadísticas min/max de _bbox_* en el footer Parquet para omitir row groups lejanos."""
+    names = pf.schema_arrow.names
+    req = ("_bbox_xmin", "_bbox_ymin", "_bbox_xmax", "_bbox_ymax")
+    if not all(c in names for c in req):
+        return None
+    i_x0, i_y0, i_x1, i_y1 = (names.index(c) for c in req)
+    qx0, qy0, qx1, qy1 = bounds_4
+    rgs = []
+    for rg_i in range(pf.num_row_groups):
+        rg_meta = pf.metadata.row_group(rg_i)
+        sx0 = rg_meta.column(i_x0).statistics
+        sy0 = rg_meta.column(i_y0).statistics
+        sx1 = rg_meta.column(i_x1).statistics
+        sy1 = rg_meta.column(i_y1).statistics
+        if not (sx0 and sy0 and sx1 and sy1 and sx0.has_min_max and sy0.has_min_max and sx1.has_min_max and sy1.has_min_max):
+            rgs.append(rg_i)
+            continue
+        if sx1.max < qx0 or sx0.min > qx1 or sy1.max < qy0 or sy0.min > qy1:
+            continue
+        rgs.append(rg_i)
+    return rgs
+
+
+def _recortar_geologia_streaming_piezo(ruta_pq: Path, geom_4326, batch_size: int = 4096, columns=None):
+    """Recorta Litologia_Nacional_SGM.parquet usando poda de row groups (_bbox_*) y columnas."""
+    pf = pq.ParquetFile(ruta_pq)
+    crs_pq = "EPSG:4326"
+    try:
+        geo_meta_raw = pf.schema_arrow.metadata.get(b"geo") if pf.schema_arrow.metadata else None
+        if geo_meta_raw:
+            geo_meta = json.loads(geo_meta_raw.decode("utf-8"))
+            primary = geo_meta.get("primary_column", "geometry")
+            crs_info = geo_meta.get("columns", {}).get(primary, {}).get("crs")
+            if crs_info:
+                crs_pq = crs_info
+    except Exception:
+        pass
+
+    geom_consulta = geom_4326
+    necesita_reproy = False
+    try:
+        from pyproj import CRS, Transformer as _PyprojTr
+        crs_obj = CRS.from_user_input(crs_pq)
+        if crs_obj.to_epsg() != 4326:
+            tr = _PyprojTr.from_crs("EPSG:4326", crs_obj, always_xy=True)
+            geom_consulta = _reproyectar_geometria_pyproj(geom_4326, tr.transform)
+            necesita_reproy = True
+    except Exception:
+        pass
+
+    rgs_validos = _row_groups_intersectan_bbox_piezo(pf, geom_consulta.bounds)
+    if rgs_validos is not None and not rgs_validos:
+        return gpd.GeoDataFrame()
+
+    esquema_cols = pf.schema_arrow.names
+    cols_bbox_internas = {"_bbox_xmin", "_bbox_ymin", "_bbox_xmax", "_bbox_ymax"}
+    if columns:
+        set_req = set(columns) | {"geometry"}
+        cols_leer = [c for c in esquema_cols if c in set_req and c not in cols_bbox_internas]
+    else:
+        cols_leer = [c for c in esquema_cols if c not in cols_bbox_internas]
+
+    shapely.prepare(geom_consulta)
+    partes = []
+    iter_kwargs = {"batch_size": batch_size, "columns": cols_leer}
+    if rgs_validos is not None:
+        iter_kwargs["row_groups"] = rgs_validos
+    for batch in pf.iter_batches(**iter_kwargs):
+        b_df = batch.to_pandas()
+        if "geometry" not in b_df.columns or b_df.empty:
+            continue
+        geoms = shapely.from_wkb(b_df["geometry"].to_numpy())
+        mask = shapely.intersects(geom_consulta, geoms)
+        if np.any(mask):
+            sub = b_df.loc[mask].copy()
+            sub["geometry"] = geoms[mask]
+            partes.append(sub)
+
+    if not partes:
+        return gpd.GeoDataFrame()
+
+    gdf_cand = gpd.GeoDataFrame(pd.concat(partes, ignore_index=True), geometry="geometry", crs=crs_pq)
+    recorte = gdf_cand.clip(geom_consulta)
+    if necesita_reproy and not recorte.empty:
+        recorte = recorte.to_crs(epsg=4326)
+    return recorte
+
+
+def _resolver_carpeta_cache_geo_piezo() -> Path:
+    primaria = DIRECTORIO_RAIZ / "data" / "cache_geologia"
+    try:
+        primaria.mkdir(parents=True, exist_ok=True)
+        prueba = primaria / f".write_test_{os.getpid()}_{threading.get_ident()}"
+        prueba.write_bytes(b"")
+        prueba.unlink()
+        return primaria
+    except OSError:
+        respaldo = Path(tempfile.gettempdir()) / "conagua_cache_geologia_piezo"
+        respaldo.mkdir(parents=True, exist_ok=True)
+        return respaldo
+
+
+def _hash_geom_piezo(geom) -> str:
+    """Hash corto de WKB para invalidar caché al cambiar la geometría de delimitación."""
+    if geom is None:
+        return "none"
+    try:
+        return hashlib.sha256(shapely.to_wkb(geom)).hexdigest()[:12]
+    except Exception:
+        return str(id(geom))
+
+
+@st.cache_data(show_spinner=False, max_entries=3, ttl=3600)
+def preparar_geologia_vectorial(clave_ac, _geom_acuifero, geom_hash="default"):
     if _geom_acuifero is None:
         return None, "Ninguna", {}
-    carpeta_cache = DIRECTORIO_RAIZ / "data" / "cache_geologia"
-    carpeta_cache.mkdir(parents=True, exist_ok=True)
-    ruta_cache_parquet = carpeta_cache / f"GEO_SHP_{clave_ac}.parquet"
+    carpeta_cache = _resolver_carpeta_cache_geo_piezo()
+    # Archivo independiente de pages/7 (GEO_SHP_*) con sufijo geom_hash por delimitación
+    ruta_cache_parquet = carpeta_cache / f"GEO_PIEZO_{clave_ac}_{geom_hash}.parquet"
 
     gdf_sgm = None
     if ruta_cache_parquet.exists() and ruta_cache_parquet.stat().st_size > 2000:
@@ -1295,16 +1388,17 @@ def preparar_geologia_vectorial(clave_ac, _geom_acuifero):
     if gdf_sgm is None or gdf_sgm.empty:
         rutas_busqueda = [DIRECTORIO_RAIZ / "data" / "geologia"]
         for r_dir in rutas_busqueda:
-            if not r_dir.exists(): continue
-            for pq_p in r_dir.glob("*.parquet"):
+            if not r_dir.exists():
+                continue
+            for pq_p in sorted(r_dir.glob("*.parquet")):
                 if any(k in pq_p.name.lower() for k in ["lito", "geo", "cnal"]) and "estructura" not in pq_p.name.lower():
                     try:
-                        gdf_temp = gpd.read_parquet(pq_p)
-                        if gdf_temp.crs is None:
-                            gdf_temp = gdf_temp.set_crs(epsg=4326)
-                        else:
-                            gdf_temp = gdf_temp.to_crs(epsg=4326)
-                        recorte = gdf_temp.clip(_geom_acuifero)
+                        recorte = _recortar_geologia_streaming_piezo(
+                            pq_p,
+                            _geom_acuifero,
+                            batch_size=4096,
+                            columns=("CLAVE_SGM", "CLAVE", "LITOLOGIA", "ROCA", "geometry"),
+                        )
                         if not recorte.empty:
                             gdf_sgm = recorte
                             break
@@ -1347,7 +1441,10 @@ def preparar_geologia_vectorial(clave_ac, _geom_acuifero):
         gdf_sgm["geometry"] = gdf_sgm.geometry.simplify(tolerance=0.0001, preserve_topology=True)
 
         try:
-            gdf_sgm.to_parquet(ruta_cache_parquet)
+            ruta_tmp_pq = ruta_cache_parquet.with_suffix(f".tmp_{os.getpid()}_{threading.get_ident()}.parquet")
+            gdf_sgm.to_parquet(ruta_tmp_pq)
+            os.replace(ruta_tmp_pq, ruta_cache_parquet)
+            limpiar_cache_disco_lru(carpeta_cache, max_mb=150.0, preservar_nombres={ruta_cache_parquet.name})
         except Exception:
             pass
         return gdf_sgm, col_sel, dic_leyenda
@@ -1357,1775 +1454,22 @@ def preparar_geologia_vectorial(clave_ac, _geom_acuifero):
 # =======================================================
 # ⚙️ 6. MOTOR GEOSTADÍSTICO MATEMÁTICO (DESACOPLADO)
 # =======================================================
-def resolver_malla_kriging(df_puntos, variable, modelo_param, bounds_limite=None, resolucion=150):
-    try:
-        from pykrige.ok import OrdinaryKriging
-        PYKRIGE_INSTALADO = True
-    except ImportError:
-        PYKRIGE_INSTALADO = False
-    if not PYKRIGE_INSTALADO:
-        return None, "Falta instalar 'pykrige' (pip install pykrige)", None, None, None, None, None, None, None, None, None
-        
-    x = np.asarray(df_puntos['Longitud'].values, dtype=np.float64)
-    y = np.asarray(df_puntos['Latitud'].values, dtype=np.float64)
-    z = np.asarray(df_puntos[variable].values, dtype=np.float64)
-    
-    if bounds_limite is not None:
-        min_x, min_y, max_x, max_y = bounds_limite
-        margen_x = (max_x - min_x) * 0.03
-        margen_y = (max_y - min_y) * 0.03
-        min_x, max_x = min_x - margen_x, max_x + margen_x
-        min_y, max_y = min_y - margen_y, max_y + margen_y
-    else:
-        margen_x = (x.max() - x.min()) * 0.15
-        margen_y = (y.max() - y.min()) * 0.15
-        min_x, max_x = x.min() - margen_x, x.max() + margen_x
-        min_y, max_y = y.min() - margen_y, y.max() + margen_y
-    
-    grid_x = np.linspace(min_x, max_x, resolucion, dtype=np.float64)
-    grid_y = np.linspace(min_y, max_y, resolucion, dtype=np.float64)
-    X, Y = np.meshgrid(grid_x, grid_y)
-    
-    props_kriging = {}
-    try:
-        v_model = 'linear'
-        v_kwargs = {}
-        var_z = float(np.var(z)) if np.var(z) > 0 else 1.0
-        rango_geom = max(0.01, float(np.hypot(x.max()-x.min(), y.max()-y.min())))
+@st.cache_data(show_spinner=False, max_entries=3, ttl=1800)
+def _kriging_cached_st(df_min, variable, modelo_param, bounds_tuple=None, resolucion=150):
+    return resolver_malla_kriging(df_min, variable, modelo_param, bounds_limite=bounds_tuple, resolucion=resolucion)
 
-        if 'Lineal' in modelo_param: 
-            v_model = 'linear'
-        elif 'Esférico' in modelo_param: 
-            v_model = 'spherical'
-        elif 'Exponencial' in modelo_param: 
-            v_model = 'exponential'
-        elif 'Gaussiano' in modelo_param: 
-            v_model = 'gaussian'
-        elif 'Square root' in modelo_param or 'Raíz Cuadrada' in modelo_param: 
-            v_model = 'power'
-            v_kwargs['variogram_parameters'] = {'scale': var_z, 'exponent': 0.5, 'nugget': 0.0}
-        elif 'Stable' in modelo_param: 
-            v_model = 'power'
-            v_kwargs['variogram_parameters'] = {'scale': var_z, 'exponent': 1.5, 'nugget': 0.0}
-        elif 'Logarítmico' in modelo_param:
-            v_model = 'custom'
-            v_kwargs['variogram_function'] = lambda p, d: p[0] * np.log1p(d) + p[1]
-            v_kwargs['variogram_parameters'] = [var_z, 0.0]
-        elif 'Cúbico' in modelo_param:
-            v_model = 'custom'
-            p0 = var_z / (rango_geom**3)
-            v_kwargs['variogram_function'] = lambda p, d: p[0] * (d**3) + p[1]
-            v_kwargs['variogram_parameters'] = [p0, 0.0]
 
-        ok = OrdinaryKriging(x, y, z, variogram_model=v_model, verbose=False, enable_plotting=False, **v_kwargs)
-        Z, ss = ok.execute('grid', grid_x, grid_y)
-        
-        exp_lags = ok.lags
-        exp_semi = ok.semivariance
-        smooth_lags = np.linspace(0, np.max(exp_lags) * 1.1, 100)
-        if v_model == 'custom': 
-            theo_semi_smooth = v_kwargs['variogram_function'](ok.variogram_model_parameters, smooth_lags)
-            theo_semi = v_kwargs['variogram_function'](ok.variogram_model_parameters, exp_lags)
-        else: 
-            theo_semi_smooth = ok.variogram_function(ok.variogram_model_parameters, smooth_lags)
-            theo_semi = ok.variogram_function(ok.variogram_model_parameters, exp_lags)
-            
-        ss_res = np.sum((exp_semi - theo_semi)**2)
-        ss_tot = np.sum((exp_semi - np.mean(exp_semi))**2)
-        r_squared = 1 - (ss_res / ss_tot) if ss_tot > 0 else 0
-        
-        fit_range = "N/A"
-        if v_model not in ['linear', 'power', 'custom'] and hasattr(ok, 'variogram_model_parameters'):
-            try:
-                fit_range = ok.variogram_model_parameters[1]
-            except Exception:
-                fit_range = "N/A"
-        
-        props_kriging = {
-            "Determination (R²)": f"{r_squared:.4f}",
-            "Fitting Range": f"{fit_range:.2f}" if isinstance(fit_range, (int, float)) else "N/A",
-            "Samples": str(len(x)),
-            "Lag Distance": f"{np.mean(np.diff(exp_lags)):.4f}",
-            "Max Distance": f"{np.max(exp_lags):.4f}"
-        }
-    except Exception as e:
-        return None, f"Error ajustando variograma {modelo_param}: {e}.", None, None, None, None, None, None, None, None, None
+def resolver_malla_kriging_cache(df_puntos, variable, modelo_param, bounds_limite=None, resolucion=150):
+    if df_puntos is None or not isinstance(df_puntos, pd.DataFrame) or df_puntos.empty or variable not in df_puntos.columns:
+        return None, "Sin datos válidos de entrada para interpolación.", None, None, None, None, None, None, None, None, None
+    cols_sub = [c for c in ('Longitud', 'Latitud', variable) if c in df_puntos.columns]
+    bounds_t = tuple(float(v) for v in bounds_limite) if bounds_limite is not None else None
+    return _kriging_cached_st(df_puntos[cols_sub].copy(), variable, str(modelo_param), bounds_t, int(resolucion))
 
-    bounds = [[min_y, min_x], [max_y, max_x]]
-    return X, Y, Z, grid_x, grid_y, bounds, props_kriging, exp_lags, exp_semi, smooth_lags, theo_semi_smooth
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=3, ttl=1800)
 def evaluar_validacion_cruzada_loocv(df_puntos, var_nombre):
-    """
-    Realiza Validación Cruzada Leave-One-Out (LOOCV) para los 8 modelos de semivariograma.
-    Calcula RMSE (m), MAE (m), ME/Sesgo (m) y R² para cada modelo.
-    Retorna un DataFrame con el ranking y un diccionario de detalles por pozo.
-    """
-    try:
-        from pykrige.ok import OrdinaryKriging
-    except ImportError:
-        return None, None, None
-        
-    if df_puntos is None or len(df_puntos) < 4:
-        return None, None, None
-        
-    df_valid = df_puntos.dropna(subset=['Longitud', 'Latitud', var_nombre]).drop_duplicates(subset=['Longitud', 'Latitud']).copy()
-    if len(df_valid) < 4:
-        return None, None, None
-        
-    x = np.asarray(df_valid['Longitud'].values, dtype=np.float64)
-    y = np.asarray(df_valid['Latitud'].values, dtype=np.float64)
-    z = np.asarray(df_valid[var_nombre].values, dtype=np.float64)
-    pozos = df_valid['Pozo'].values
-    n = len(x)
-    
-    modelos_disponibles = [
-        "Esférico (spherical)", 
-        "Exponencial (exponential)", 
-        "Gaussiano (gaussian)", 
-        "Lineal (no nugget)", 
-        "Raíz Cuadrada (square root)", 
-        "Logarítmico", 
-        "Stable (0 < k < 2)", 
-        "Cúbico"
-    ]
-    
-    resultados_lista = []
-    detalles_dict = {}
-    
-    for m_label in modelos_disponibles:
-        y_obs_list, y_pred_list, pozos_list = [], [], []
-        
-        for i in range(n):
-            train_mask = np.ones(n, dtype=bool)
-            train_mask[i] = False
-            
-            sub_x = x[train_mask]
-            sub_y = y[train_mask]
-            sub_z = z[train_mask]
-            
-            var_z = float(np.var(sub_z)) if np.var(sub_z) > 0 else 1.0
-            rango_geom = max(0.01, float(np.hypot(sub_x.max() - sub_x.min(), sub_y.max() - sub_y.min())))
-            
-            v_model = 'linear'
-            v_kwargs = {}
-            
-            if 'Lineal' in m_label:
-                v_model = 'linear'
-            elif 'Esférico' in m_label:
-                v_model = 'spherical'
-            elif 'Exponencial' in m_label:
-                v_model = 'exponential'
-            elif 'Gaussiano' in m_label:
-                v_model = 'gaussian'
-            elif 'Square root' in m_label or 'Raíz Cuadrada' in m_label:
-                v_model = 'power'
-                v_kwargs['variogram_parameters'] = {'scale': var_z, 'exponent': 0.5, 'nugget': 0.0}
-            elif 'Stable' in m_label:
-                v_model = 'power'
-                v_kwargs['variogram_parameters'] = {'scale': var_z, 'exponent': 1.5, 'nugget': 0.0}
-            elif 'Logarítmico' in m_label:
-                v_model = 'custom'
-                v_kwargs['variogram_function'] = lambda p, d: p[0] * np.log1p(d) + p[1]
-                v_kwargs['variogram_parameters'] = [var_z, 0.0]
-            elif 'Cúbico' in m_label:
-                v_model = 'custom'
-                p0 = var_z / (rango_geom**3)
-                v_kwargs['variogram_function'] = lambda p, d: p[0] * (d**3) + p[1]
-                v_kwargs['variogram_parameters'] = [p0, 0.0]
-                
-            try:
-                ok = OrdinaryKriging(sub_x, sub_y, sub_z, variogram_model=v_model, verbose=False, enable_plotting=False, **v_kwargs)
-                pred, _ = ok.execute('points', [x[i]], [y[i]])
-                val_pred = float(pred[0])
-                if not np.isnan(val_pred):
-                    y_obs_list.append(float(z[i]))
-                    y_pred_list.append(val_pred)
-                    pozos_list.append(pozos[i])
-            except Exception:
-                pass
-                
-        if len(y_pred_list) >= max(3, int(n * 0.7)):
-            arr_obs = np.array(y_obs_list)
-            arr_pred = np.array(y_pred_list)
-            residuos = arr_obs - arr_pred
-            
-            rmse = float(np.sqrt(np.mean(residuos**2)))
-            mae = float(np.mean(np.abs(residuos)))
-            me_sesgo = float(np.mean(residuos))
-            
-            ss_res = np.sum(residuos**2)
-            ss_tot = np.sum((arr_obs - np.mean(arr_obs))**2)
-            r2 = float(1.0 - (ss_res / ss_tot)) if ss_tot > 0 else 0.0
-            
-            df_det = pd.DataFrame({
-                'Pozo': pozos_list,
-                'Observado': np.round(arr_obs, 2),
-                'Predicho_LOOCV': np.round(arr_pred, 2),
-                'Residual_m': np.round(residuos, 2),
-                'Abs_Residual_m': np.round(np.abs(residuos), 2)
-            }).sort_values(by='Abs_Residual_m', ascending=False)
-            
-            detalles_dict[m_label] = df_det
-            
-            resultados_lista.append({
-                'Modelo': m_label,
-                'RMSE (m)': round(rmse, 3),
-                'MAE (m)': round(mae, 3),
-                'Sesgo ME (m)': round(me_sesgo, 3),
-                'R²': round(r2, 4),
-                'Muestras': len(y_pred_list)
-            })
-            
-    if not resultados_lista:
-        return None, None, None
-        
-    df_ranking = pd.DataFrame(resultados_lista).sort_values(by='RMSE (m)', ascending=True).reset_index(drop=True)
-    df_ranking.insert(0, 'Rank', [f"{'🥇' if i==0 else ('🥈' if i==1 else ('🥉' if i==2 else f'{i+1}º'))}" for i in range(len(df_ranking))])
-    
-    modelo_optimo = df_ranking.iloc[0]['Modelo']
-    
-    return df_ranking, modelo_optimo, detalles_dict
-
-def empaquetar_shapefile_zip(gdf, base_name):
-    with tempfile.TemporaryDirectory() as tmpdir:
-        shp_path = os.path.join(tmpdir, f"{base_name}.shp")
-        if gdf.crs is None: gdf = gdf.set_crs(epsg=4326)
-        else: gdf = gdf.to_crs(epsg=4326)
-            
-        gdf.to_file(shp_path, driver="ESRI Shapefile", encoding="utf-8")
-        
-        prj_path = os.path.join(tmpdir, f"{base_name}.prj")
-        if not os.path.exists(prj_path):
-            with open(prj_path, "w") as f_prj:
-                f_prj.write('GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]')
-                
-        zip_buf = io.BytesIO()
-        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in os.listdir(tmpdir):
-                zf.write(os.path.join(tmpdir, f), arcname=f)
-        zip_buf.seek(0)
-        return zip_buf.getvalue()
-
-def generar_geotiff_bytes(Z_masked, bounds):
-    import matplotlib.pyplot as plt
-    try:
-        import rasterio
-        from rasterio.transform import from_bounds
-        from rasterio.io import MemoryFile
-        RASTERIO_INSTALADO = True
-    except ImportError:
-        RASTERIO_INSTALADO = False
-    
-    min_y, min_x = bounds[0]
-    max_y, max_x = bounds[1]
-    height, width = Z_masked.shape
-    Z_flipped = np.flipud(Z_masked).astype(np.float32)
-    data_write = np.nan_to_num(Z_flipped, nan=-9999.0)
-
-    if RASTERIO_INSTALADO:
-        transform = from_bounds(min_x, min_y, max_x, max_y, width, height)
-        with MemoryFile() as memfile:
-            with memfile.open(
-                driver='GTiff', height=height, width=width, count=1,
-                dtype='float32', crs='EPSG:4326', transform=transform, nodata=-9999.0
-            ) as dst:
-                dst.write(data_write, 1)
-            return memfile.read()
-    else:
-        buf = io.BytesIO()
-        plt.imsave(buf, Z_flipped, cmap='Blues', format='tiff')
-        return buf.getvalue()
-
-# =======================================================
-# 🌐 6.5 EXPORTACIÓN GEOGRÁFICA KMZ (GOOGLE EARTH)
-# =======================================================
-def _hex_a_kml_color(hex_str, alpha="ff"):
-    """Convierte un color hexadecimal '#RRGGBB' a formato KML 'aabbggrr'."""
-    if not hex_str:
-        return f"{alpha}ffffff"
-    h = str(hex_str).lstrip('#').strip()
-    if len(h) == 6:
-        r, g, b = h[0:2], h[2:4], h[4:6]
-        return f"{alpha}{b}{g}{r}".lower()
-    elif len(h) == 8:
-        return h.lower()
-    return f"{alpha}ffffff"
-
-def _geom_a_kml(geom):
-    """Convierte geometrías Shapely o diccionarios GeoJSON a KML válido."""
-    if geom is None:
-        return ""
-    if isinstance(geom, dict):
-        gtype = geom.get("type", "")
-        coords = geom.get("coordinates", [])
-        if gtype == "Point":
-            return f"<Point><altitudeMode>clampToGround</altitudeMode><coordinates>{coords[0]},{coords[1]},0</coordinates></Point>"
-        elif gtype == "LineString":
-            c_str = " ".join([f"{pt[0]},{pt[1]},0" for pt in coords if len(pt) >= 2])
-            return f"<LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><coordinates>{c_str}</coordinates></LineString>"
-        elif gtype == "MultiLineString":
-            res = ["<MultiGeometry>"]
-            for line in coords:
-                c_str = " ".join([f"{pt[0]},{pt[1]},0" for pt in line if len(pt) >= 2])
-                res.append(f"<LineString><tessellate>1</tessellate><coordinates>{c_str}</coordinates></LineString>")
-            res.append("</MultiGeometry>")
-            return "".join(res)
-        elif gtype == "Polygon":
-            if not coords:
-                return ""
-            ext = " ".join([f"{pt[0]},{pt[1]},0" for pt in coords[0] if len(pt) >= 2])
-            res = [f"<Polygon><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>{ext}</coordinates></LinearRing></outerBoundaryIs>"]
-            for ring in coords[1:]:
-                inte = " ".join([f"{pt[0]},{pt[1]},0" for pt in ring if len(pt) >= 2])
-                res.append(f"<innerBoundaryIs><LinearRing><coordinates>{inte}</coordinates></LinearRing></innerBoundaryIs>")
-            res.append("</Polygon>")
-            return "".join(res)
-        elif gtype == "MultiPolygon":
-            res = ["<MultiGeometry>"]
-            for poly in coords:
-                if not poly:
-                    continue
-                ext = " ".join([f"{pt[0]},{pt[1]},0" for pt in poly[0] if len(pt) >= 2])
-                res.append(f"<Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>{ext}</coordinates></LinearRing></outerBoundaryIs>")
-                for ring in poly[1:]:
-                    inte = " ".join([f"{pt[0]},{pt[1]},0" for pt in ring if len(pt) >= 2])
-                    res.append(f"<innerBoundaryIs><LinearRing><coordinates>{inte}</coordinates></LinearRing></innerBoundaryIs>")
-                res.append("</Polygon>")
-            res.append("</MultiGeometry>")
-            return "".join(res)
-        return ""
-    if hasattr(geom, "is_empty") and geom.is_empty:
-        return ""
-    gt = getattr(geom, "geom_type", "")
-    if gt == 'Point':
-        return f"<Point><altitudeMode>clampToGround</altitudeMode><coordinates>{geom.x},{geom.y},0</coordinates></Point>"
-    elif gt == 'LineString':
-        coords = " ".join([f"{x},{y},0" for x, y in geom.coords])
-        return f"<LineString><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><coordinates>{coords}</coordinates></LineString>"
-    elif gt == 'MultiLineString':
-        res = ["<MultiGeometry>"]
-        for line in geom.geoms:
-            coords = " ".join([f"{x},{y},0" for x, y in line.coords])
-            res.append(f"<LineString><tessellate>1</tessellate><coordinates>{coords}</coordinates></LineString>")
-        res.append("</MultiGeometry>")
-        return "".join(res)
-    elif gt == 'Polygon':
-        ext = " ".join([f"{x},{y},0" for x, y in geom.exterior.coords])
-        res = [f"<Polygon><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>{ext}</coordinates></LinearRing></outerBoundaryIs>"]
-        for interior in geom.interiors:
-            inte = " ".join([f"{x},{y},0" for x, y in interior.coords])
-            res.append(f"<innerBoundaryIs><LinearRing><coordinates>{inte}</coordinates></LinearRing></innerBoundaryIs>")
-        res.append("</Polygon>")
-        return "".join(res)
-    elif gt == 'MultiPolygon':
-        res = ["<MultiGeometry>"]
-        for p in geom.geoms:
-            res.append(_geom_a_kml(p))
-        res.append("</MultiGeometry>")
-        return "".join(res)
-    return ""
-
-def _extraer_punto_medio(geom):
-    """Extrae las coordenadas [lon, lat] del punto medio de una línea para rotular cotas en KML."""
-    if geom is None:
-        return None
-    try:
-        if isinstance(geom, dict):
-            gtype = geom.get("type", "")
-            coords = geom.get("coordinates", [])
-            if gtype == "LineString" and coords:
-                return coords[len(coords) // 2]
-            elif gtype == "MultiLineString" and coords:
-                longest = max(coords, key=lambda l: len(l)) if coords else []
-                return longest[len(longest) // 2] if longest else None
-        elif hasattr(geom, "geom_type"):
-            if geom.geom_type == "LineString" and not geom.is_empty:
-                pt = geom.interpolate(0.5, normalized=True)
-                return [pt.x, pt.y]
-            elif geom.geom_type == "MultiLineString" and not geom.is_empty:
-                longest = max(geom.geoms, key=lambda g: g.length) if geom.geoms else None
-                if longest:
-                    pt = longest.interpolate(0.5, normalized=True)
-                    return [pt.x, pt.y]
-    except Exception:
-        pass
-    return None
-
-def _parse_geojson_features(geojson_input):
-    if not geojson_input:
-        return []
-    if isinstance(geojson_input, (bytes, bytearray)):
-        geojson_input = geojson_input.decode('utf-8', errors='ignore')
-    if isinstance(geojson_input, str):
-        try:
-            data = json.loads(geojson_input)
-        except Exception:
-            return []
-    elif isinstance(geojson_input, dict):
-        data = geojson_input
-    elif hasattr(geojson_input, "iterfeatures"):
-        try:
-            return list(geojson_input.iterfeatures())
-        except Exception:
-            return []
-    elif hasattr(geojson_input, "__geo_interface__"):
-        gi = geojson_input.__geo_interface__
-        return gi.get("features", [gi]) if gi.get("type") == "FeatureCollection" else [gi]
-    else:
-        return []
-    
-    if data.get("type") == "FeatureCollection":
-        return data.get("features", [])
-    elif data.get("type") == "Feature":
-        return [data]
-    return []
-
-def _construir_kml_geologia(geojson_geo):
-    """Genera las etiquetas KML para la capa de Geología Oficial SGM con colores litológicos oficiales."""
-    feat_geo = _parse_geojson_features(geojson_geo)
-    if not feat_geo:
-        return []
-    lines = [f'  <Folder><name>Geología SGM ({len(feat_geo)} unidades litológicas)</name><open>0</open>']
-    for idx, feat in enumerate(feat_geo):
-        props = feat.get("properties", {})
-        geom = feat.get("geometry", {})
-        col_hex = props.get("COLOR_HEX", "#B0BEC5")
-        kml_color = _hex_a_kml_color(col_hex, alpha="99")  # ~60% opacidad
-        kml_borde = _hex_a_kml_color("#444444", alpha="cc")
-
-        clave_sgm = html.escape(str(props.get("CLAVE_SGM", props.get("CLAVE", props.get("LITOLOGIA", f"Geo-{idx+1}")))))
-        roca = html.escape(str(props.get("ROCA", props.get("LITOLOGIA", "N/D"))))
-        formacion = html.escape(str(props.get("FORMACION", "N/D")))
-        era = html.escape(str(props.get("ERA", "N/D")))
-
-        geom_kml = _geom_a_kml(geom)
-        if geom_kml:
-            lines.append('    <Placemark>')
-            lines.append(f'      <name>{clave_sgm} ({roca})</name>')
-            lines.append('      <Style>')
-            lines.append(f'        <LineStyle><color>{kml_borde}</color><width>1.0</width></LineStyle>')
-            lines.append(f'        <PolyStyle><color>{kml_color}</color><fill>1</fill><outline>1</outline></PolyStyle>')
-            lines.append('        <LabelStyle><scale>0</scale></LabelStyle>')
-            lines.append('      </Style>')
-            lines.append('      <description><![CDATA[')
-            lines.append('        <div style="font-family:Arial,sans-serif;font-size:11.5px;min-width:200px;">')
-            lines.append(f'          <div style="font-weight:700;color:#691C32;font-size:12px;margin-bottom:4px;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">🏛️ Geología SGM: {clave_sgm}</div>')
-            lines.append('          <table style="width:100%;border-collapse:collapse;font-size:10.5px;">')
-            lines.append(f'            <tr><td style="color:#64748b;">Roca / Litología:</td><td><b>{roca}</b></td></tr>')
-            if formacion != "N/D":
-                lines.append(f'            <tr><td style="color:#64748b;">Formación:</td><td>{formacion}</td></tr>')
-            if era != "N/D":
-                lines.append(f'            <tr><td style="color:#64748b;">Era / Periodo:</td><td>{era}</td></tr>')
-            lines.append(f'            <tr><td style="color:#64748b;">Color Oficial:</td><td><span style="display:inline-block;width:12px;height:12px;background-color:{col_hex};border:1px solid #999;border-radius:2px;vertical-align:middle;"></span> {col_hex}</td></tr>')
-            lines.append('          </table>')
-            lines.append('        </div>')
-            lines.append('      ]]></description>')
-            lines.append(f'      {geom_kml}')
-            lines.append('    </Placemark>')
-    lines.append('  </Folder>')
-    return lines
-
-def _construir_kml_repda(geojson_repda):
-    """Genera las etiquetas KML para las Concesiones y Captaciones REPDA del acuífero con colores de uso y sin saturación visual."""
-    feat_repda = _parse_geojson_features(geojson_repda)
-    if not feat_repda:
-        return []
-    lines = [f'  <Folder><name>Concesiones REPDA ({len(feat_repda)} captaciones)</name><open>0</open>']
-    for idx, feat in enumerate(feat_repda):
-        props = feat.get("properties", {})
-        coords = feat.get("geometry", {}).get("coordinates", [])
-        if len(coords) < 2:
-            continue
-        folio = html.escape(str(props.get("folio", props.get("TITULO", props.get("titulo", f"REPDA-{idx+1}")))))
-        titular = html.escape(str(props.get("titular", props.get("TITULAR", "Sin Titular"))))
-        uso = html.escape(str(props.get("uso", props.get("USO", "No Especificado"))))
-        vol_m3 = float(props.get("volumen_m3", props.get("VOL_TOTAL", props.get("volumen", 0.0))))
-        vol_hm3 = float(props.get("volumen_hm3", vol_m3 / 1e6))
-        prof = float(props.get("profundidad_m", 0.0))
-        color_uso = props.get("color") or get_repda_uso_color(uso)
-        kml_color = _hex_a_kml_color(color_uso, alpha="ff")
-
-        prof_row = f'            <tr><td style="color:#64748b;">Profundidad de Perforación:</td><td>{prof:.1f} m</td></tr>' if prof > 0 else ''
-
-        lines.append('    <Placemark>')
-        lines.append(f'      <name>{folio} ({uso})</name>')
-        lines.append('      <Style>')
-        lines.append(f'        <IconStyle><scale>0.6</scale><color>{kml_color}</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>')
-        lines.append('        <LabelStyle><scale>0</scale></LabelStyle>')
-        lines.append('      </Style>')
-        lines.append('      <description><![CDATA[')
-        lines.append('        <div style="font-family:Arial,sans-serif;font-size:11.5px;min-width:220px;">')
-        lines.append(f'          <div style="font-weight:700;color:#166534;font-size:12px;margin-bottom:4px;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">💧 Concesión REPDA: {folio}</div>')
-        lines.append('          <table style="width:100%;border-collapse:collapse;font-size:10.5px;">')
-        lines.append(f'            <tr><td style="color:#64748b;">Titular:</td><td><b>{titular}</b></td></tr>')
-        lines.append(f'            <tr><td style="color:#64748b;">Uso Concesionado:</td><td><b>{uso}</b></td></tr>')
-        lines.append(f'            <tr><td style="color:#64748b;">Volumen Anual:</td><td><b>{vol_m3:,.1f} m³/año</b> ({vol_hm3:.4f} hm³)</td></tr>')
-        if prof_row:
-            lines.append(prof_row)
-        lines.append(f'            <tr><td style="color:#64748b;">Coordenadas:</td><td>{coords[1]:.5f}, {coords[0]:.5f}</td></tr>')
-        lines.append('          </table>')
-        lines.append('        </div>')
-        lines.append('      ]]></description>')
-        lines.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{coords[0]},{coords[1]},0</coordinates></Point>')
-        lines.append('    </Placemark>')
-    lines.append('  </Folder>')
-    return lines
-
-def _generar_png_flecha_flujo():
-    """Genera una imagen PNG estilizada de flecha hidrológica con antialiasing para vectores KMZ."""
-    try:
-        from PIL import Image, ImageDraw
-        size = 128
-        scale = 4
-        S = size * scale  # 512
-        img = Image.new('RGBA', (S, S), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        
-        cx = S / 2.0
-        top_y = 35.0 * scale
-        bot_y = 100.0 * scale
-        stem_w = 8.5 * scale
-        head_w = 32.0 * scale
-        head_h = 48.0 * scale
-        
-        p_tip = (cx, top_y)
-        p_head_r = (cx + head_w, top_y + head_h)
-        p_in_r = (cx + stem_w, top_y + head_h - 8.0 * scale)
-        p_stem_br = (cx + stem_w, bot_y)
-        p_stem_bl = (cx - stem_w, bot_y)
-        p_in_l = (cx - stem_w, top_y + head_h - 8.0 * scale)
-        p_head_l = (cx - head_w, top_y + head_h)
-        
-        poly = [p_tip, p_head_r, p_in_r, p_stem_br, p_stem_bl, p_in_l, p_head_l]
-        
-        # Borde blanco exterior para alto contraste sobre satélite, ráster o geología
-        draw.polygon(poly, fill=(2, 132, 199, 255), outline=(255, 255, 255, 255), width=int(5.5 * scale))
-        draw.polygon(poly, fill=(2, 132, 199, 255))
-        
-        img_res = img.resize((size, size), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        img_res.save(buf, format='PNG')
-        return buf.getvalue()
-    except Exception:
-        return None
-
-def generar_kmz_dinamica_flujo(
-    clave_actual, nombre_acuifero, anio_sel, var_real,
-    bounds, img_kriging_png, geojson_iso, geojson_flujo,
-    df_pozos, delim_geom=None, props_kriging=None, marcadores_adicionales=None,
-    geojson_geo=None, geojson_repda=None
-):
-    nombre_acuifero_safe = html.escape(str(nombre_acuifero))
-    var_label = "Elevación Piezométrica" if "elev" in str(var_real).lower() or "carga" in str(var_real).lower() else "Profundidad al Nivel Estático"
-    unidad = "msnm" if "elev" in str(var_real).lower() or "carga" in str(var_real).lower() else "m"
-
-    min_y, min_x = float(bounds[0][0]), float(bounds[0][1])
-    max_y, max_x = float(bounds[1][0]), float(bounds[1][1])
-
-    centro_lon = (min_x + max_x) / 2.0
-    centro_lat = (min_y + max_y) / 2.0
-    dx_m = (max_x - min_x) * 111320.0 * math.cos(math.radians(centro_lat))
-    dy_m = (max_y - min_y) * 110574.0
-    range_flujo_m = max(30000.0, max(dx_m, dy_m) * 1.5)
-
-    kml = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<kml xmlns="http://www.opengis.net/kml/2.2">',
-        '<Document>',
-        f'  <name>Piezometría y Dinámica de Flujo ({anio_sel}) - {clave_actual} {nombre_acuifero_safe}</name>',
-        '  <open>1</open>',
-        '  <LookAt>',
-        f'    <longitude>{centro_lon:.6f}</longitude>',
-        f'    <latitude>{centro_lat:.6f}</latitude>',
-        '    <altitude>0</altitude>',
-        '    <heading>0</heading>',
-        '    <tilt>0</tilt>',
-        f'    <range>{range_flujo_m:.0f}</range>',
-        '    <altitudeMode>clampToGround</altitudeMode>',
-        '  </LookAt>',
-        '  <description><![CDATA[',
-        '    <div style="font-family:Arial,sans-serif;font-size:12px;color:#1e293b;max-width:320px;">',
-        f'      <h3 style="color:#691C32;margin:0 0 6px 0;border-bottom:2px solid #691C32;padding-bottom:4px;">Acuífero {clave_actual} - {nombre_acuifero_safe}</h3>',
-        f'      <p style="margin:4px 0;"><b>Variable Modelada:</b> {var_label} ({unidad})</p>',
-        f'      <p style="margin:4px 0;"><b>Año de Análisis:</b> {anio_sel}</p>',
-        f'      <p style="margin:4px 0;"><b>Pozos Activos:</b> {len(df_pozos) if df_pozos is not None else 0}</p>',
-        '      <p style="font-size:10.5px;color:#64748b;margin-top:6px;">Generado por la Plataforma Oficial de Geohidrología y Balances de Aguas Subterráneas.</p>',
-        '    </div>',
-        '  ]]></description>',
-        '  <Style id="style-limite">',
-        '    <LineStyle><color>ff321c69</color><width>2.5</width></LineStyle>',
-        '    <PolyStyle><color>15321c69</color><fill>1</fill><outline>1</outline></PolyStyle>',
-        '  </Style>',
-        '  <Style id="style-iso">',
-        '    <LineStyle><color>ffe0d000</color><width>2.2</width></LineStyle>',
-        '    <IconStyle><scale>0</scale></IconStyle>',
-        '    <LabelStyle><scale>0.85</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-flujo-line">',
-        '    <LineStyle><color>ffd07000</color><width>2.6</width></LineStyle>',
-        '    <LabelStyle><scale>0</scale></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-pozo-extra-manual">',
-        '    <IconStyle><scale>0.85</scale><color>ff0054d3</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>',
-        '    <LabelStyle><scale>0.8</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-pozo-extra-csv">',
-        '    <IconStyle><scale>0.85</scale><color>ffb98029</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>',
-        '    <LabelStyle><scale>0.8</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>'
-    ]
-
-    if delim_geom is not None:
-        geom_kml = _geom_a_kml(delim_geom)
-        if geom_kml:
-            kml.append('  <Folder><name>1. Límite del Acuífero</name>')
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>Polígono Oficial ({clave_actual})</name>')
-            kml.append('      <styleUrl>#style-limite</styleUrl>')
-            kml.append(f'      {geom_kml}')
-            kml.append('    </Placemark>')
-            kml.append('  </Folder>')
-
-    if img_kriging_png:
-        r2_txt = f"{props_kriging.get('Determination (R²)', 'N/D')}" if props_kriging else "N/D"
-        rango_txt = f"{props_kriging.get('Fitting Range', 'N/D')}" if props_kriging else "N/D"
-        kml.append('  <Folder><name>2. Superficie Piezométrica (Ráster Kriging)</name>')
-        kml.append('    <GroundOverlay>')
-        kml.append(f'      <name>Malla Kriging {var_label} ({anio_sel})</name>')
-        kml.append('      <description><![CDATA[')
-        kml.append(f'        <b>Modelo Geostadístico:</b> Kriging Ordinario<br><b>R²:</b> {r2_txt}<br><b>Rango de Ajuste:</b> {rango_txt}')
-        kml.append('      ]]></description>')
-        kml.append('      <Icon><href>kriging_overlay.png</href></Icon>')
-        kml.append('      <LatLonBox>')
-        kml.append(f'        <north>{max_y:.6f}</north><south>{min_y:.6f}</south><east>{max_x:.6f}</east><west>{min_x:.6f}</west><rotation>0</rotation>')
-        kml.append('      </LatLonBox>')
-        kml.append('    </GroundOverlay>')
-        kml.append('  </Folder>')
-
-    feat_iso = _parse_geojson_features(geojson_iso)
-    if feat_iso:
-        kml.append(f'  <Folder><name>3. Isopiezas Piezométricas ({len(feat_iso)} curvas)</name>')
-        for idx, feat in enumerate(feat_iso):
-            geom = feat.get("geometry", {})
-            props = feat.get("properties", {})
-            cota = props.get("COTA_M", "N/D")
-            geom_kml = _geom_a_kml(geom)
-            mid_pt = _extraer_punto_medio(geom)
-            if geom_kml:
-                if mid_pt:
-                    geom_final = f"<MultiGeometry>{geom_kml}<Point><altitudeMode>clampToGround</altitudeMode><coordinates>{mid_pt[0]},{mid_pt[1]},0</coordinates></Point></MultiGeometry>"
-                else:
-                    geom_final = geom_kml
-
-                kml.append('    <Placemark>')
-                kml.append(f'      <name>{cota} {unidad}</name>')
-                kml.append('      <styleUrl>#style-iso</styleUrl>')
-                kml.append('      <description><![CDATA[')
-                kml.append(f'        <div style="font-family:Arial,sans-serif;font-size:11px;">')
-                kml.append(f'          <b>Isopieza Piezométrica</b><br>')
-                kml.append(f'          Cota: <b>{cota} {unidad}</b><br>')
-                kml.append(f'          Variable: {var_label}')
-                kml.append('        </div>')
-                kml.append('      ]]></description>')
-                kml.append(f'      {geom_final}')
-                kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    feat_flujo = _parse_geojson_features(geojson_flujo)
-    if feat_flujo:
-        kml.append(f'  <Folder><name>4. Vectores de Flujo Subterráneo ({len(feat_flujo)} vectores)</name>')
-        
-        # Graduación suave de escala por gradiente hidráulico
-        todos_grad = [float(f.get("properties", {}).get("GRAD_M_KM", 0.0)) for f in feat_flujo if f.get("properties")]
-        max_grad = max(todos_grad) if todos_grad else 1.0
-
-        for idx, feat in enumerate(feat_flujo):
-            props = feat.get("properties", {})
-            coords = feat.get("geometry", {}).get("coordinates", [])
-            if len(coords) < 2:
-                continue
-            lo, la = float(coords[0]), float(coords[1])
-            grad_m_km = float(props.get("GRAD_M_KM", 0.0))
-            az = float(props.get("AZIMUT_DEG", 0.0))
-            trans = props.get("TRANSMISIVIDAD_M2_DIA", None)
-            caudal = props.get("CAUDAL_UNIT_M2_DIA", None)
-
-            # Escala suave proporcional al gradiente hidráulico (entre 0.72 y 1.15)
-            if max_grad > 0:
-                scale_v = round(0.72 + 0.38 * min(1.0, math.sqrt(max(0.0, grad_m_km) / max(max_grad, 1e-4))), 2)
-            else:
-                scale_v = 0.85
-
-            desc_flujo = f"""
-            <div style="font-family:Arial,sans-serif;font-size:11px;min-width:215px;">
-              <div style="font-weight:700;color:#0284c7;font-size:12px;margin-bottom:4px;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">🧭 Vector Hidrodinámico #{idx+1}</div>
-              <table style="width:100%;border-collapse:collapse;margin-top:4px;font-size:10.5px;">
-                <tr><td style="color:#64748b;">Dirección (Azimut):</td><td><b>{az:.1f}°</b></td></tr>
-                <tr><td style="color:#64748b;">Gradiente (i):</td><td><b>{grad_m_km:.2f} m/km</b></td></tr>
-                {"<tr><td style='color:#64748b;'>Transmisividad (T):</td><td><b>" + f"{trans:.2f} m²/d</b></td></tr>" if trans is not None else ""}
-                {"<tr><td style='color:#64748b;'>Caudal Unitario (q):</td><td><b>" + f"{caudal:.3f} m²/d</b></td></tr>" if caudal is not None else ""}
-                <tr><td style="color:#64748b;">Coordenadas:</td><td>{la:.5f}, {lo:.5f}</td></tr>
-              </table>
-            </div>
-            """
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>Flujo #{idx+1} ({az:.0f}° | {grad_m_km:.1f} m/km)</name>')
-            kml.append('      <Style>')
-            kml.append('        <IconStyle>')
-            kml.append(f'          <scale>{scale_v}</scale>')
-            kml.append(f'          <heading>{az:.1f}</heading>')
-            kml.append('          <Icon><href>arrow_flow.png</href></Icon>')
-            kml.append('          <hotSpot x="0.5" y="0.5" xunits="fraction" yunits="fraction"/>')
-            kml.append('        </IconStyle>')
-            kml.append('        <LabelStyle><scale>0</scale></LabelStyle>')
-            kml.append('      </Style>')
-            kml.append(f'      <description><![CDATA[{desc_flujo}]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lo:.6f},{la:.6f},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    if df_pozos is not None and not df_pozos.empty:
-        kml.append(f'  <Folder><name>5. Red de Monitoreo Piezométrico ({len(df_pozos)} pozos)</name>')
-        for _, r in df_pozos.iterrows():
-            pz_nom = html.escape(str(r.get("Pozo", "Sin Nombre")))
-            lat = float(r.get("Latitud", 0.0))
-            lon = float(r.get("Longitud", 0.0))
-            val = float(r.get(var_real, 0.0))
-            t_dato = str(r.get("Tipo_Dato", "Medición Real"))
-            anio_m = int(r.get("Año_Medido", r.get("Año", anio_sel)))
-            col_p = r.get("Color")
-            if not col_p or pd.isna(col_p):
-                col_p = "#285c4d"
-            tend_p = str(r.get("Tendencia", "Monitoreo Oficial"))
-            kml_col = _hex_a_kml_color(col_p, alpha="ff")
-
-            desc_pz = f"""
-            <div style="font-family:Arial,sans-serif;font-size:11px;min-width:215px;">
-              <h4 style="color:#691C32;margin:0 0 4px 0;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">📍 Pozo: {pz_nom}</h4>
-              <table style="width:100%;border-collapse:collapse;font-size:10.5px;">
-                <tr><td style="color:#64748b;">Nivel ({unidad}):</td><td><b>{val:.2f} {unidad}</b></td></tr>
-                <tr><td style="color:#64748b;">Tendencia Piezométrica:</td><td><b>{tend_p}</b></td></tr>
-                <tr><td style="color:#64748b;">Año Sincronizado:</td><td>{anio_sel} (Medido: {anio_m})</td></tr>
-                <tr><td style="color:#64748b;">Tipo de Registro:</td><td>{t_dato}</td></tr>
-                <tr><td style="color:#64748b;">Coordenadas:</td><td>{lat:.5f}, {lon:.5f}</td></tr>
-              </table>
-            </div>
-            """
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>{pz_nom} ({val:.1f} {unidad})</name>')
-            kml.append('      <Style>')
-            kml.append(f'        <IconStyle><scale>0.85</scale><color>{kml_col}</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>')
-            kml.append('        <LabelStyle><scale>0.75</scale><color>ffffffff</color></LabelStyle>')
-            kml.append('      </Style>')
-            kml.append(f'      <description><![CDATA[{desc_pz}]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon},{lat},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    if marcadores_adicionales:
-        kml.append(f'  <Folder><name>6. Puntos Adicionales ({len(marcadores_adicionales)} puntos)</name>')
-        for idx, pt in enumerate(marcadores_adicionales):
-            nom_pt = html.escape(str(pt.get("nombre", f"Punto {idx+1}")))
-            lat_pt = float(pt.get("lat", 0.0))
-            lon_pt = float(pt.get("lon", 0.0))
-            fuente_pt = pt.get("fuente", "manual")
-            tipo_pt = pt.get("tipo", "Marcador")
-            style_pt = "#style-pozo-extra-csv" if fuente_pt == "csv" else "#style-pozo-extra-manual"
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>{nom_pt}</name>')
-            kml.append(f'      <styleUrl>{style_pt}</styleUrl>')
-            kml.append('      <description><![CDATA[')
-            kml.append(f'        <b>{nom_pt}</b><br>Fuente: {fuente_pt}<br>Tipo: {tipo_pt}<br>Coord: {lat_pt:.5f}, {lon_pt:.5f}')
-            kml.append('      ]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon_pt},{lat_pt},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    # 7. Geología SGM (Litología)
-    if geojson_geo:
-        kml.extend(_construir_kml_geologia(geojson_geo))
-
-    # 8. Concesiones REPDA del Acuífero
-    if geojson_repda:
-        kml.extend(_construir_kml_repda(geojson_repda))
-
-    kml.append('</Document>')
-    kml.append('</kml>')
-    kml_str = chr(10).join(kml)
-
-    buf_kmz = io.BytesIO()
-    with zipfile.ZipFile(buf_kmz, 'w', zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('doc.kml', kml_str.encode('utf-8'))
-        if img_kriging_png:
-            zf.writestr('kriging_overlay.png', img_kriging_png)
-        img_arrow_png = _generar_png_flecha_flujo()
-        if img_arrow_png:
-            zf.writestr('arrow_flow.png', img_arrow_png)
-    buf_kmz.seek(0)
-    return buf_kmz.getvalue()
-
-def generar_kmz_evolucion(
-    clave_actual, nombre_acuifero, anio_t1, anio_t2,
-    bounds, img_evo_png, geojson_iso_bytes,
-    df_pz_evo, delim_geom=None, resumen_repda=None, geojson_repda_str=None,
-    geojson_geo=None
-):
-    nombre_acuifero_safe = html.escape(str(nombre_acuifero))
-    min_y, min_x = float(bounds[0][0]), float(bounds[0][1])
-    max_y, max_x = float(bounds[1][0]), float(bounds[1][1])
-
-    centro_lon = (min_x + max_x) / 2.0
-    centro_lat = (min_y + max_y) / 2.0
-    dx_m = (max_x - min_x) * 111320.0 * math.cos(math.radians(centro_lat))
-    dy_m = (max_y - min_y) * 110574.0
-    range_evo_m = max(30000.0, max(dx_m, dy_m) * 1.5)
-
-    kml = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<kml xmlns="http://www.opengis.net/kml/2.2">',
-        '<Document>',
-        f'  <name>Evolución Piezométrica Δh ({anio_t1} - {anio_t2}) - {clave_actual} {nombre_acuifero_safe}</name>',
-        '  <open>1</open>',
-        '  <LookAt>',
-        f'    <longitude>{centro_lon:.6f}</longitude>',
-        f'    <latitude>{centro_lat:.6f}</latitude>',
-        '    <altitude>0</altitude>',
-        '    <heading>0</heading>',
-        '    <tilt>0</tilt>',
-        f'    <range>{range_evo_m:.0f}</range>',
-        '    <altitudeMode>clampToGround</altitudeMode>',
-        '  </LookAt>',
-        '  <description><![CDATA[',
-        '    <div style="font-family:Arial,sans-serif;font-size:12px;color:#1e293b;max-width:320px;">',
-        f'      <h3 style="color:#691C32;margin:0 0 6px 0;border-bottom:2px solid #691C32;padding-bottom:4px;">Acuífero {clave_actual} - {nombre_acuifero_safe}</h3>',
-        f'      <p style="margin:4px 0;"><b>Periodo Multianual:</b> {anio_t1} → {anio_t2}</p>',
-        f'      <p style="margin:4px 0;"><b>Pozos con Diagnóstico:</b> {len(df_pz_evo) if df_pz_evo is not None else 0}</p>',
-        '      <p style="font-size:10.5px;color:#64748b;margin-top:6px;">Generado por la Plataforma Oficial de Geohidrología y Balances de Aguas Subterráneas.</p>',
-        '    </div>',
-        '  ]]></description>',
-        '  <Style id="style-limite">',
-        '    <LineStyle><color>ff321c69</color><width>2.5</width></LineStyle>',
-        '    <PolyStyle><color>15321c69</color><fill>1</fill><outline>1</outline></PolyStyle>',
-        '  </Style>',
-        '  <Style id="style-iso-abat">',
-        '    <LineStyle><color>ff0000b3</color><width>2.2</width></LineStyle>',
-        '    <IconStyle><scale>0</scale></IconStyle>',
-        '    <LabelStyle><scale>0.85</scale><color>ff8888ff</color></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-iso-recup">',
-        '    <LineStyle><color>ffcc5500</color><width>2.2</width></LineStyle>',
-        '    <IconStyle><scale>0</scale></IconStyle>',
-        '    <LabelStyle><scale>0.85</scale><color>ffffff88</color></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-iso-equil">',
-        '    <LineStyle><color>ff503e2c</color><width>2.2</width></LineStyle>',
-        '    <IconStyle><scale>0</scale></IconStyle>',
-        '    <LabelStyle><scale>0.85</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>'
-    ]
-
-    if delim_geom is not None:
-        geom_kml = _geom_a_kml(delim_geom)
-        if geom_kml:
-            kml.append('  <Folder><name>1. Límite del Acuífero</name>')
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>Polígono Oficial ({clave_actual})</name>')
-            kml.append('      <styleUrl>#style-limite</styleUrl>')
-            kml.append(f'      {geom_kml}')
-            kml.append('    </Placemark>')
-            kml.append('  </Folder>')
-
-    if img_evo_png:
-        kml.append('  <Folder><name>2. Superficie de Abatimiento Δh (Ráster Divergente)</name>')
-        kml.append('    <GroundOverlay>')
-        kml.append(f'      <name>Variación Piezométrica Δh ({anio_t1} - {anio_t2})</name>')
-        kml.append('      <description><![CDATA[')
-        kml.append(f'        <b>Cálculo Diferencial:</b> Δh = Carga({anio_t2}) - Carga({anio_t1})<br>Ráster con escala cromática divergente (Rojo: Abatimiento | Azul: Recuperación)')
-        kml.append('      ]]></description>')
-        kml.append('      <Icon><href>evolucion_overlay.png</href></Icon>')
-        kml.append('      <LatLonBox>')
-        kml.append(f'        <north>{max_y:.6f}</north><south>{min_y:.6f}</south><east>{max_x:.6f}</east><west>{min_x:.6f}</west><rotation>0</rotation>')
-        kml.append('      </LatLonBox>')
-        kml.append('    </GroundOverlay>')
-        kml.append('  </Folder>')
-
-    feat_iso = _parse_geojson_features(geojson_iso_bytes)
-    if feat_iso:
-        kml.append(f'  <Folder><name>3. Isolíneas de Variación Δh ({len(feat_iso)} isolíneas)</name>')
-        for idx, feat in enumerate(feat_iso):
-            geom = feat.get("geometry", {})
-            props = feat.get("properties", {})
-            dh_val = float(props.get("DELTA_H_M", 0.0))
-            tipo_iso = props.get("TIPO", "Abatimiento" if dh_val < 0 else "Recuperación")
-
-            if dh_val < -1e-4:
-                style_iso = "#style-iso-abat"
-            elif dh_val > 1e-4:
-                style_iso = "#style-iso-recup"
-            else:
-                style_iso = "#style-iso-equil"
-
-            geom_kml = _geom_a_kml(geom)
-            mid_pt = _extraer_punto_medio(geom)
-            if geom_kml:
-                if mid_pt:
-                    geom_final = f"<MultiGeometry>{geom_kml}<Point><altitudeMode>clampToGround</altitudeMode><coordinates>{mid_pt[0]},{mid_pt[1]},0</coordinates></Point></MultiGeometry>"
-                else:
-                    geom_final = geom_kml
-
-                kml.append('    <Placemark>')
-                kml.append(f'      <name>Δh = {dh_val:+.1f} m</name>')
-                kml.append(f'      <styleUrl>{style_iso}</styleUrl>')
-                kml.append('      <description><![CDATA[')
-                kml.append(f'        <b>Isolínea Diferencial Δh:</b> {dh_val:+.2f} m<br><b>Comportamiento:</b> {tipo_iso}')
-                kml.append('      ]]></description>')
-                kml.append(f'      {geom_final}')
-                kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    df_pz_df = df_pz_evo if isinstance(df_pz_evo, pd.DataFrame) else pd.DataFrame(df_pz_evo if df_pz_evo else [])
-    if df_pz_df is not None and not df_pz_df.empty:
-        kml.append(f'  <Folder><name>4. Diagnóstico de Pozos ({len(df_pz_df)} pozos)</name>')
-        for _, r in df_pz_df.iterrows():
-            pz_nom = html.escape(str(r.get("Pozo", "Sin Nombre")))
-            lat = float(r.get("Latitud", 0.0))
-            lon = float(r.get("Longitud", 0.0))
-            dh = float(r.get("Delta_h_m", 0.0))
-            tasa = float(r.get("Tasa_m_anio", 0.0))
-            cond = str(r.get("Condicion", "N/D"))
-
-            col_p = r.get("Color")
-            if not col_p or pd.isna(col_p):
-                if "crítico" in cond.lower() or "severo" in cond.lower(): col_p = "#9f2241"
-                elif "moderado" in cond.lower(): col_p = "#ea580c"
-                elif "leve" in cond.lower(): col_p = "#f59e0b"
-                elif "recuper" in cond.lower(): col_p = "#16a34a"
-                else: col_p = "#64748b"
-            kml_col = _hex_a_kml_color(col_p, alpha="ff")
-
-            c1 = r.get(f"Carga_{anio_t1}_msnm", "N/D")
-            c2 = r.get(f"Carga_{anio_t2}_msnm", "N/D")
-
-            desc_pz = f"""
-            <div style="font-family:Arial,sans-serif;font-size:11px;min-width:220px;">
-              <h4 style="color:#691C32;margin:0 0 4px 0;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">📍 Pozo: {pz_nom}</h4>
-              <table style="width:100%;border-collapse:collapse;font-size:10.5px;">
-                <tr><td style="color:#64748b;">Condición:</td><td><b>{cond}</b></td></tr>
-                <tr><td style="color:#64748b;">Variación Neta (Δh):</td><td><b>{dh:+.2f} m</b></td></tr>
-                <tr><td style="color:#64748b;">Tasa Promedio Anual:</td><td><b>{tasa:+.2f} m/año</b></td></tr>
-                <tr><td style="color:#64748b;">Nivel en {anio_t1}:</td><td>{c1} msnm</td></tr>
-                <tr><td style="color:#64748b;">Nivel en {anio_t2}:</td><td>{c2} msnm</td></tr>
-                <tr><td style="color:#64748b;">Coordenadas:</td><td>{lat:.5f}, {lon:.5f}</td></tr>
-              </table>
-            </div>
-            """
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>{pz_nom} ({dh:+.1f} m | {tasa:+.2f} m/a)</name>')
-            kml.append('      <Style>')
-            kml.append(f'        <IconStyle><scale>0.85</scale><color>{kml_col}</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>')
-            kml.append('        <LabelStyle><scale>0.75</scale><color>ffffffff</color></LabelStyle>')
-            kml.append('      </Style>')
-            kml.append(f'      <description><![CDATA[{desc_pz}]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon},{lat},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    # 5. Concesiones REPDA del Acuífero
-    if geojson_repda_str:
-        kml.extend(_construir_kml_repda(geojson_repda_str))
-
-    # 6. Geología SGM (Litología)
-    if geojson_geo:
-        kml.extend(_construir_kml_geologia(geojson_geo))
-
-    kml.append('</Document>')
-    kml.append('</kml>')
-    kml_str = chr(10).join(kml)
-
-    buf_kmz = io.BytesIO()
-    with zipfile.ZipFile(buf_kmz, 'w', zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('doc.kml', kml_str.encode('utf-8'))
-        if img_evo_png:
-            zf.writestr('evolucion_overlay.png', img_evo_png)
-    buf_kmz.seek(0)
-    return buf_kmz.getvalue()
-
-def generar_kmz_cobertura(
-    clave_actual, nombre_acuifero, radio_km,
-    geojson_ciega, geojson_cubierta,
-    df_pozos, df_propuestas, delim_geom=None, res_metricas=None,
-    geojson_geo=None, geojson_repda=None
-):
-    nombre_acuifero_safe = html.escape(str(nombre_acuifero))
-    metricas = res_metricas or {}
-    area_tot = metricas.get('area_total_km2', 0.0)
-    area_cie = metricas.get('area_ciega_km2', 0.0)
-    pct_cie = metricas.get('pct_ciega', 0.0)
-    pct_cub = metricas.get('pct_cubierta', 0.0)
-    km2_pz = metricas.get('km2_por_pozo', 0.0)
-
-    lookat_lines = []
-    if delim_geom is not None and not delim_geom.is_empty:
-        c_lon = float(delim_geom.centroid.x)
-        c_lat = float(delim_geom.centroid.y)
-        minx_c, miny_c, maxx_c, maxy_c = delim_geom.bounds
-        dx_c = (maxx_c - minx_c) * 111320.0 * math.cos(math.radians(c_lat))
-        dy_c = (maxy_c - miny_c) * 110574.0
-        range_cob_m = max(30000.0, max(dx_c, dy_c) * 1.5)
-        lookat_lines = [
-            '  <LookAt>',
-            f'    <longitude>{c_lon:.6f}</longitude>',
-            f'    <latitude>{c_lat:.6f}</latitude>',
-            '    <altitude>0</altitude>',
-            '    <heading>0</heading>',
-            '    <tilt>0</tilt>',
-            f'    <range>{range_cob_m:.0f}</range>',
-            '    <altitudeMode>clampToGround</altitudeMode>',
-            '  </LookAt>'
-        ]
-
-    kml = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<kml xmlns="http://www.opengis.net/kml/2.2">',
-        '<Document>',
-        f'  <name>Cobertura y Zonas Ciegas (R={radio_km:.1f} km) - {clave_actual} {nombre_acuifero_safe}</name>',
-        '  <open>1</open>'] + lookat_lines + [
-        '  <description><![CDATA[',
-        '    <div style="font-family:Arial,sans-serif;font-size:12px;color:#1e293b;max-width:320px;">',
-        f'      <h3 style="color:#691C32;margin:0 0 6px 0;border-bottom:2px solid #691C32;padding-bottom:4px;">Acuífero {clave_actual} - {nombre_acuifero_safe}</h3>',
-        f'      <p style="margin:4px 0;"><b>Superficie Total:</b> {area_tot:,.1f} km²</p>',
-        f'      <p style="margin:4px 0;"><b>Radio de Representatividad:</b> {radio_km:.1f} km</p>',
-        f'      <p style="margin:4px 0;"><b>Cobertura de Monitoreo:</b> <span style="color:#16a34a;font-weight:700;">{pct_cub:.1f}%</span></p>',
-        f'      <p style="margin:4px 0;"><b>Zonas Ciegas (Sin Datos):</b> <span style="color:#dc2626;font-weight:700;">{pct_cie:.1f}% ({area_cie:,.1f} km²)</span></p>',
-        f'      <p style="margin:4px 0;"><b>Densidad Media:</b> 1 pozo c/{km2_pz:.1f} km²</p>',
-        '      <p style="font-size:10.5px;color:#64748b;margin-top:6px;">Generado por la Plataforma Oficial de Geohidrología y Balances de Aguas Subterráneas.</p>',
-        '    </div>',
-        '  ]]></description>',
-        '  <Style id="style-limite">',
-        '    <LineStyle><color>ff321c69</color><width>2.5</width></LineStyle>',
-        '    <PolyStyle><color>10321c69</color><fill>1</fill><outline>1</outline></PolyStyle>',
-        '  </Style>',
-        '  <Style id="style-ciega">',
-        '    <LineStyle><color>ff1111cc</color><width>2.0</width></LineStyle>',
-        '    <PolyStyle><color>731111cc</color><fill>1</fill><outline>1</outline></PolyStyle>',
-        '  </Style>',
-        '  <Style id="style-cubierta">',
-        '    <LineStyle><color>ff228822</color><width>1.5</width></LineStyle>',
-        '    <PolyStyle><color>4d22aa22</color><fill>1</fill><outline>1</outline></PolyStyle>',
-        '  </Style>',
-        '  <Style id="style-pozo-exist">',
-        '    <IconStyle><scale>0.85</scale><color>ffd07000</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle>',
-        '    <LabelStyle><scale>0.75</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>',
-        '  <Style id="style-pozo-prop">',
-        '    <IconStyle><scale>1.0</scale><color>ff0099ff</color><Icon><href>https://maps.google.com/mapfiles/kml/shapes/target.png</href></Icon></IconStyle>',
-        '    <LabelStyle><scale>0.8</scale><color>ffffffff</color></LabelStyle>',
-        '  </Style>'
-    ]
-
-    if delim_geom is not None:
-        geom_kml = _geom_a_kml(delim_geom)
-        if geom_kml:
-            kml.append('  <Folder><name>1. Límite del Acuífero</name>')
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>Polígono Oficial ({area_tot:,.1f} km²)</name>')
-            kml.append('      <styleUrl>#style-limite</styleUrl>')
-            kml.append(f'      {geom_kml}')
-            kml.append('    </Placemark>')
-            kml.append('  </Folder>')
-
-    feat_cie = _parse_geojson_features(geojson_ciega)
-    if feat_cie:
-        kml.append(f'  <Folder><name>2. Zonas Ciegas de Monitoreo (Sin Cobertura: {pct_cie:.1f}%)</name>')
-        for idx, feat in enumerate(feat_cie):
-            geom = feat.get("geometry", {})
-            geom_kml = _geom_a_kml(geom)
-            if geom_kml:
-                kml.append('    <Placemark>')
-                kml.append(f'      <name>Zona Ciega #{idx+1}</name>')
-                kml.append('      <styleUrl>#style-ciega</styleUrl>')
-                kml.append('      <description><![CDATA[')
-                kml.append('        <div style="font-family:Arial,sans-serif;font-size:11px;">')
-                kml.append('          <b style="color:#b91c1c;">⚠️ Vacío de Información Geohidrológica</b><br>')
-                kml.append('          Esta región carece de pozos de observación activos en el radio especificado.<br>')
-                kml.append('          Cualquier interpolación espacial en este sector incurre en alta incertidumbre.')
-                kml.append('        </div>')
-                kml.append('      ]]></description>')
-                kml.append(f'      {geom_kml}')
-                kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    feat_cub = _parse_geojson_features(geojson_cubierta)
-    if feat_cub:
-        kml.append(f'  <Folder><name>3. Cobertura Activa de Pozos (Radio R={radio_km:.1f} km: {pct_cub:.1f}%)</name>')
-        for idx, feat in enumerate(feat_cub):
-            geom = feat.get("geometry", {})
-            geom_kml = _geom_a_kml(geom)
-            if geom_kml:
-                kml.append('    <Placemark>')
-                kml.append(f'      <name>Polígono Cobertura #{idx+1}</name>')
-                kml.append('      <styleUrl>#style-cubierta</styleUrl>')
-                kml.append('      <description><![CDATA[')
-                kml.append('        <div style="font-family:Arial,sans-serif;font-size:11px;">')
-                kml.append(f'          <b>Superficie Monitoreada</b><br>Radio de Influencia: <b>{radio_km:.1f} km</b>')
-                kml.append('        </div>')
-                kml.append('      ]]></description>')
-                kml.append(f'      {geom_kml}')
-                kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    df_pz_ex = df_pozos if isinstance(df_pozos, pd.DataFrame) else pd.DataFrame(df_pozos if df_pozos else [])
-    if df_pz_ex is not None and not df_pz_ex.empty:
-        kml.append(f'  <Folder><name>4. Pozos de Monitoreo Existentes ({len(df_pz_ex)} pozos)</name>')
-        for _, r in df_pz_ex.iterrows():
-            pz_nom = html.escape(str(r.get("Pozo", "Sin Nombre")))
-            lat = float(r.get("Latitud", 0.0))
-            lon = float(r.get("Longitud", 0.0))
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>{pz_nom}</name>')
-            kml.append('      <styleUrl>#style-pozo-exist</styleUrl>')
-            kml.append('      <description><![CDATA[')
-            kml.append(f'        <b>Pozo de Monitoreo:</b> {pz_nom}<br>Radio de Cobertura: {radio_km:.1f} km<br>Coord: {lat:.5f}, {lon:.5f}')
-            kml.append('      ]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon},{lat},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    df_pr = df_propuestas if isinstance(df_propuestas, pd.DataFrame) else pd.DataFrame(df_propuestas if df_propuestas else [])
-    if df_pr is not None and not df_pr.empty:
-        kml.append(f'  <Folder><name>5. Propuestas de Nuevos Pozos ({len(df_pr)} sitios prioritarios)</name>')
-        for _, r in df_pr.iterrows():
-            p_id = html.escape(str(r.get("ID", "Sitio")))
-            lat = float(r.get("Latitud", 0.0))
-            lon = float(r.get("Longitud", 0.0))
-            area_v = float(r.get("Area_Vacio_km2", 0.0))
-            dist_p = float(r.get("Dist_Pozo_km", 0.0))
-            prio = str(r.get("Prioridad", "Media"))
-
-            desc_prop = f"""
-            <div style="font-family:Arial,sans-serif;font-size:11px;min-width:210px;">
-              <h4 style="color:#ea580c;margin:0 0 4px 0;border-bottom:1px solid #CBD5E1;padding-bottom:2px;">🎯 Nuevo Sitio Propuesto: {p_id}</h4>
-              <table style="width:100%;border-collapse:collapse;font-size:10.5px;">
-                <tr><td style="color:#64748b;">Prioridad de Instalación:</td><td><b>{prio}</b></td></tr>
-                <tr><td style="color:#64748b;">Área de Vacío a Capturar:</td><td><b>{area_v:,.1f} km²</b></td></tr>
-                <tr><td style="color:#64748b;">Distancia a Pozo Cercano:</td><td><b>{dist_p:.1f} km</b></td></tr>
-                <tr><td style="color:#64748b;">Coordenadas:</td><td>{lat:.5f}, {lon:.5f}</td></tr>
-              </table>
-            </div>
-            """
-            kml.append('    <Placemark>')
-            kml.append(f'      <name>Sitio Sugerido {p_id}</name>')
-            kml.append('      <styleUrl>#style-pozo-prop</styleUrl>')
-            kml.append(f'      <description><![CDATA[{desc_prop}]]></description>')
-            kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon},{lat},0</coordinates></Point>')
-            kml.append('    </Placemark>')
-        kml.append('  </Folder>')
-
-    # 6. Geología SGM (Litología)
-    if geojson_geo:
-        kml.extend(_construir_kml_geologia(geojson_geo))
-
-    # 7. Concesiones REPDA del Acuífero
-    if geojson_repda:
-        kml.extend(_construir_kml_repda(geojson_repda))
-
-    kml.append('</Document>')
-    kml.append('</kml>')
-    kml_str = chr(10).join(kml)
-
-    buf_kmz = io.BytesIO()
-    with zipfile.ZipFile(buf_kmz, 'w', zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr('doc.kml', kml_str.encode('utf-8'))
-    buf_kmz.seek(0)
-    return buf_kmz.getvalue()
-
-# =======================================================
-# 🎨 7. RENDERIZADO VISUAL REACTIVO (<30 ms)
-# =======================================================
-def render_imagen_kriging(X, Y, Z_masked, bounds):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    
-    fig = plt.figure(figsize=(10, 10), frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.axis('off')
-    ax.set_xlim(bounds[0][1], bounds[1][1])
-    ax.set_ylim(bounds[0][0], bounds[1][0])
-    
-    ax.contourf(X, Y, Z_masked, levels=40, cmap='Blues')
-    
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', transparent=True, pad_inches=0)
-    plt.close(fig)
-    
-    vmin = float(np.nanmin(Z_masked)) if not np.isnan(np.nanmin(Z_masked)) else 0.0
-    vmax = float(np.nanmax(Z_masked)) if not np.isnan(np.nanmax(Z_masked)) else 100.0
-    return buf.getvalue(), vmin, vmax
-
-def render_imagen_isolineas(X, Y, Z_masked, bounds, intervalo_iso, var_nombre):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    
-    fig = plt.figure(figsize=(10, 10), frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.axis('off')
-    ax.set_xlim(bounds[0][1], bounds[1][1])
-    ax.set_ylim(bounds[0][0], bounds[1][0])
-    
-    vmin = float(np.nanmin(Z_masked)) if not np.isnan(np.nanmin(Z_masked)) else 0.0
-    vmax = float(np.nanmax(Z_masked)) if not np.isnan(np.nanmax(Z_masked)) else 100.0
-    if intervalo_iso <= 0: intervalo_iso = 5.0
-    
-    niveles = np.arange(np.floor(vmin / intervalo_iso) * intervalo_iso, 
-                        np.ceil(vmax / intervalo_iso) * intervalo_iso + intervalo_iso, 
-                        intervalo_iso)
-    if len(niveles) < 2: niveles = np.linspace(vmin, vmax, 5)
-        
-    contours = ax.contour(X, Y, Z_masked, levels=niveles, colors='white', linestyles='dashed', linewidths=1.6, alpha=0.95)
-    ax.clabel(contours, inline=True, fontsize=10.5, fmt='%1.1f', colors='#002B49')
-    
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', transparent=True, pad_inches=0)
-    plt.close(fig)
-    
-    features, line_geoms, cotas = [], [], []
-    try:
-        for level_val, segs in zip(contours.levels, contours.allsegs):
-            for seg in segs:
-                if len(seg) >= 2:
-                    coords = [[round(float(pt[0]), 6), round(float(pt[1]), 6)] for pt in seg]
-                    features.append({
-                        "type": "Feature",
-                        "geometry": {"type": "LineString", "coordinates": coords},
-                        "properties": {"COTA_M": round(float(level_val), 2), "VARIABLE": var_nombre}
-                    })
-                    if GEOPANDAS_INSTALADO:
-                        line_geoms.append(LineString(coords))
-                        cotas.append(round(float(level_val), 2))
-    except Exception:
-        pass
-
-    geojson_bytes = json.dumps({"type": "FeatureCollection", "features": features}, indent=2).encode('utf-8')
-    shp_zip_bytes = None
-    if GEOPANDAS_INSTALADO and line_geoms:
-        df_iso = pd.DataFrame({"COTA_M": cotas, "VARIABLE": [var_nombre]*len(cotas)})
-        gdf_iso = gpd.GeoDataFrame(df_iso, geometry=line_geoms, crs="EPSG:4326")
-        shp_zip_bytes = empaquetar_shapefile_zip(gdf_iso, f"isopiezas_{clave_actual}")
-        
-    return buf.getvalue(), geojson_bytes, shp_zip_bytes
-
-def render_imagen_vectores(X, Y, Z, grid_x, grid_y, bounds, variable, densidad_flujo, inside_mask, transmisividad=0.0):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    
-    # Conversión geométrica métrica (WGS84) para gradiente físico real en m/m
-    lat_media = float(np.mean(grid_y))
-    m_por_deg_lat = 111132.954
-    m_por_deg_lon = 111412.84 * np.cos(np.radians(lat_media))
-    
-    step_x_m = float(abs(grid_x[1] - grid_x[0])) * m_por_deg_lon if len(grid_x) > 1 else 100.0
-    step_y_m = float(abs(grid_y[1] - grid_y[0])) * m_por_deg_lat if len(grid_y) > 1 else 100.0
-    
-    dy, dx = np.gradient(Z, step_y_m, step_x_m)
-    # Ley de Darcy: flujo va en sentido contrario al gradiente de carga hidráulica (-gradiente)
-    Vx, Vy = (-dx, -dy) if variable == 'Carga_Hidraulica' else (dx, dy)
-        
-    magnitude = np.sqrt(Vx**2 + Vy**2)
-    magnitude = np.where(magnitude == 0, 1e-10, magnitude)
-    Vx_norm, Vy_norm = (Vx / magnitude), (Vy / magnitude)
-    
-    resolucion = len(grid_x)
-    paso = max(1, int(resolucion / max(4, densidad_flujo)))
-    
-    X_sub = X[::paso, ::paso]
-    Y_sub = Y[::paso, ::paso]
-    Vx_sub = Vx_norm[::paso, ::paso]
-    Vy_sub = Vy_norm[::paso, ::paso]
-    Mag_sub = magnitude[::paso, ::paso]
-    inside_sub = inside_mask[::paso, ::paso]
-    
-    fig = plt.figure(figsize=(10, 10), frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.axis('off')
-    ax.set_xlim(bounds[0][1], bounds[1][1])
-    ax.set_ylim(bounds[0][0], bounds[1][0])
-    
-    validos = inside_sub & (~np.isnan(Mag_sub))
-    if np.any(validos):
-        ax.quiver(
-            X_sub[validos], Y_sub[validos], 
-            Vx_sub[validos], Vy_sub[validos], 
-            Mag_sub[validos], 
-            cmap='Blues_r', alpha=0.85, scale=densidad_flujo * 1.8, width=0.0035, headwidth=3.5, headlength=4.5
-        )
-    
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', transparent=True, pad_inches=0)
-    plt.close(fig)
-
-    lons = X_sub[validos]
-    lats = Y_sub[validos]
-    v_x = Vx_sub[validos]
-    v_y = Vy_sub[validos]
-    mags = Mag_sub[validos]
-    azimut = (np.degrees(np.arctan2(v_x, v_y)) + 360) % 360
-
-    features_vec, points_geom, data_records = [], [], []
-    for lo, la, vx, vy, mg, az in zip(lons, lats, v_x, v_y, mags, azimut):
-        rec = {
-            "LONGITUD": round(float(lo), 6), "LATITUD": round(float(la), 6),
-            "GRADIENTE": round(float(mg), 6), "GRAD_M_KM": round(float(mg) * 1000.0, 3),
-            "AZIMUT_DEG": round(float(az), 1),
-            "VX": round(float(vx), 5), "VY": round(float(vy), 5)
-        }
-        if transmisividad > 0:
-            rec["TRANSMISIVIDAD_M2_DIA"] = round(float(transmisividad), 2)
-            rec["CAUDAL_UNIT_M2_DIA"] = round(float(transmisividad * float(mg)), 3)
-        data_records.append(rec)
-        features_vec.append({
-            "type": "Feature",
-            "geometry": {"type": "Point", "coordinates": [rec["LONGITUD"], rec["LATITUD"]]},
-            "properties": rec
-        })
-        if GEOPANDAS_INSTALADO:
-            points_geom.append(Point(rec["LONGITUD"], rec["LATITUD"]))
-
-    geojson_bytes = json.dumps({"type": "FeatureCollection", "features": features_vec}, indent=2).encode('utf-8')
-    shp_zip_bytes = None
-    if GEOPANDAS_INSTALADO and points_geom:
-        gdf_vec = gpd.GeoDataFrame(pd.DataFrame(data_records), geometry=points_geom, crs="EPSG:4326")
-        shp_zip_bytes = empaquetar_shapefile_zip(gdf_vec, f"vectores_flujo_{clave_actual}")
-        
-    return buf.getvalue(), geojson_bytes, shp_zip_bytes
-
-def render_imagen_evolucion_divergente(X, Y, delta_Z_masked, bounds):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import TwoSlopeNorm
-    
-    fig = plt.figure(figsize=(10, 10), frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.axis('off')
-    ax.set_xlim(bounds[0][1], bounds[1][1])
-    ax.set_ylim(bounds[0][0], bounds[1][0])
-    
-    val_valid = delta_Z_masked[~np.isnan(delta_Z_masked)]
-    if len(val_valid) == 0:
-        vmin, vmax = -5.0, 5.0
-    else:
-        vmin = float(np.min(val_valid))
-        vmax = float(np.max(val_valid))
-        
-    if vmin >= 0:
-        vmin = -0.05
-    if vmax <= 0:
-        vmax = 0.05
-        
-    try:
-        norm = TwoSlopeNorm(vcenter=0.0, vmin=vmin, vmax=vmax)
-        ax.contourf(X, Y, delta_Z_masked, levels=50, cmap='RdBu', norm=norm, extend='both')
-    except Exception:
-        ax.contourf(X, Y, delta_Z_masked, levels=50, cmap='RdBu', extend='both')
-    
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', transparent=True, pad_inches=0)
-    plt.close(fig)
-    
-    return buf.getvalue(), vmin, vmax
-
-def render_imagen_isolineas_evolucion(X, Y, delta_Z_masked, bounds, intervalo_iso, clave_actual):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    
-    fig = plt.figure(figsize=(10, 10), frameon=False)
-    ax = fig.add_axes([0, 0, 1, 1])
-    ax.axis('off')
-    ax.set_xlim(bounds[0][1], bounds[1][1])
-    ax.set_ylim(bounds[0][0], bounds[1][0])
-    
-    val_valid = delta_Z_masked[~np.isnan(delta_Z_masked)]
-    if len(val_valid) == 0:
-        vmin, vmax = -5.0, 5.0
-    else:
-        vmin = float(np.min(val_valid))
-        vmax = float(np.max(val_valid))
-        
-    if intervalo_iso <= 0:
-        intervalo_iso = 2.0
-        
-    min_cota = np.floor(vmin / intervalo_iso) * intervalo_iso
-    max_cota = np.ceil(vmax / intervalo_iso) * intervalo_iso
-    niveles = np.arange(min_cota, max_cota + intervalo_iso * 0.5, intervalo_iso)
-    if len(niveles) < 2:
-        niveles = np.linspace(vmin, vmax, 5)
-        
-    niveles_neg = [round(float(n), 2) for n in niveles if n < -1e-4]
-    niveles_cero = [round(float(n), 2) for n in niveles if abs(n) <= 1e-4]
-    niveles_pos = [round(float(n), 2) for n in niveles if n > 1e-4]
-    
-    contours_all = []
-    if niveles_neg:
-        c_neg = ax.contour(X, Y, delta_Z_masked, levels=niveles_neg, colors='#990000', linestyles='solid', linewidths=1.8, alpha=0.95)
-        ax.clabel(c_neg, inline=True, fontsize=10, fmt='%.1f m', colors='#660000')
-        contours_all.append(c_neg)
-    if niveles_cero:
-        c_cero = ax.contour(X, Y, delta_Z_masked, levels=niveles_cero, colors='#2C3E50', linestyles='solid', linewidths=2.2, alpha=0.95)
-        ax.clabel(c_cero, inline=True, fontsize=10.5, fmt='0.0 m (Equilibrio)', colors='#1A252F')
-        contours_all.append(c_cero)
-    if niveles_pos:
-        c_pos = ax.contour(X, Y, delta_Z_masked, levels=niveles_pos, colors='#0055AA', linestyles='dashed', linewidths=1.8, alpha=0.95)
-        ax.clabel(c_pos, inline=True, fontsize=10, fmt='+%.1f m', colors='#003366')
-        contours_all.append(c_pos)
-        
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', transparent=True, pad_inches=0)
-    plt.close(fig)
-    
-    features, line_geoms, cotas = [], [], []
-    for cnt in contours_all:
-        try:
-            for level_val, segs in zip(cnt.levels, cnt.allsegs):
-                for seg in segs:
-                    if len(seg) >= 2:
-                        coords = [[round(float(pt[0]), 6), round(float(pt[1]), 6)] for pt in seg]
-                        tipo_cota = "Abatimiento" if level_val < -1e-4 else ("Equilibrio" if abs(level_val) <= 1e-4 else "Recuperación")
-                        features.append({
-                            "type": "Feature",
-                            "geometry": {"type": "LineString", "coordinates": coords},
-                            "properties": {"DELTA_H_M": round(float(level_val), 2), "TIPO": tipo_cota}
-                        })
-                        if GEOPANDAS_INSTALADO:
-                            line_geoms.append(LineString(coords))
-                            cotas.append(round(float(level_val), 2))
-        except Exception:
-            pass
-            
-    geojson_bytes = json.dumps({"type": "FeatureCollection", "features": features}, indent=2).encode('utf-8')
-    shp_zip_bytes = None
-    if GEOPANDAS_INSTALADO and line_geoms:
-        df_iso = pd.DataFrame({"DELTA_H_M": cotas, "TIPO": ["Abatimiento" if c < -1e-4 else ("Equilibrio" if abs(c) <= 1e-4 else "Recuperación") for c in cotas]})
-        gdf_iso = gpd.GeoDataFrame(df_iso, geometry=line_geoms, crs="EPSG:4326")
-        shp_zip_bytes = empaquetar_shapefile_zip(gdf_iso, f"isolineas_delta_h_{clave_actual}")
-        
-    return buf.getvalue(), geojson_bytes, shp_zip_bytes
-
-# =======================================================
-# 📄 GENERADOR DE DICTAMEN GEOHIDROLÓGICO OFICIAL (.DOCX)
-# =======================================================
-def _formatear_celda_dictamen(celda, texto, fondo_hex=None, negrita=False, tamano_pt=9, alineacion=WD_ALIGN_PARAGRAPH.LEFT, color_hex="1E293B", cursiva=False):
-    tcPr = celda._tc.get_or_add_tcPr()
-    tcVAlign = tcPr.find(qn('w:vAlign'))
-    if tcVAlign is None:
-        tcVAlign = OxmlElement('w:vAlign')
-        tcPr.append(tcVAlign)
-    tcVAlign.set(qn('w:val'), "center")
-    
-    if fondo_hex:
-        shd = tcPr.find(qn('w:shd'))
-        if shd is not None:
-            tcPr.remove(shd)
-        tcShd = OxmlElement('w:shd')
-        tcShd.set(qn('w:val'), 'clear')
-        tcShd.set(qn('w:color'), 'auto')
-        tcShd.set(qn('w:fill'), fondo_hex)
-        tcPr.append(tcShd)
-        
-    celda.text = ""
-    p = celda.paragraphs[0]
-    p.alignment = alineacion
-    p.paragraph_format.space_before = Pt(2.5)
-    p.paragraph_format.space_after = Pt(2.5)
-    
-    run = p.add_run(str(texto))
-    run.font.name = 'Calibri'
-    run.font.size = Pt(tamano_pt)
-    run.font.bold = negrita
-    run.font.italic = cursiva
-    if color_hex:
-        run.font.color.rgb = RGBColor.from_string(color_hex)
-
-def _estilizar_tabla_dictamen(tabla, color_borde="CBD5E1"):
-    tabla.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tblPr = tabla._tbl.tblPr
-    tblBorders = tblPr.find(qn('w:tblBorders'))
-    if tblBorders is not None:
-        tblPr.remove(tblBorders)
-    tblBorders = OxmlElement('w:tblBorders')
-    for borde in ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']:
-        el = OxmlElement(f'w:{borde}')
-        el.set(qn('w:val'), 'single')
-        el.set(qn('w:sz'), '4')
-        el.set(qn('w:color'), color_borde)
-        tblBorders.append(el)
-    tblPr.append(tblBorders)
-
-def _agregar_seccion_dictamen(doc, num, titulo):
-    p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(12)
-    p.paragraph_format.space_after = Pt(4)
-    run = p.add_run(f"{num}. {titulo.upper()}")
-    run.bold = True
-    run.font.size = Pt(11)
-    run.font.color.rgb = RGBColor(0x69, 0x1C, 0x32)
-
-def generar_docx_dictamen_piezometrico(
-    clave_acuifero,
-    nombre_acuifero,
-    estado_acuifero,
-    area_km2,
-    df_piezo,
-    poligono_geom=None,
-    t_darcy=0.0,
-    resumen_repda=None,
-    resumen_cobertura=None,
-    resumen_delta_v=None
-):
-    if not DOCX_DISPONIBLE:
-        return b""
-    
-    doc = Document()
-    for s in doc.sections:
-        s.top_margin = Cm(2.0)
-        s.bottom_margin = Cm(2.0)
-        s.left_margin = Cm(2.5)
-        s.right_margin = Cm(2.5)
-
-    # Membrete Oficial CONAGUA
-    p_header = doc.add_paragraph()
-    p_header.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    p_header.paragraph_format.space_after = Pt(2)
-    
-    r1 = p_header.add_run("COMISIÓN NACIONAL DEL AGUA\n")
-    r1.bold = True
-    r1.font.size = Pt(13)
-    r1.font.color.rgb = RGBColor(0x69, 0x1C, 0x32)
-    
-    r2 = p_header.add_run("SUBDIRECCIÓN GENERAL TÉCNICA | GERENCIA DE AGUAS SUBTERRÁNEAS\n")
-    r2.bold = True
-    r2.font.size = Pt(9.5)
-    r2.font.color.rgb = RGBColor(0x24, 0x40, 0x62)
-    
-    r3 = p_header.add_run("DICTAMEN GEOHIDROLÓGICO Y AUDITORÍA DE LA RED PIEZOMÉTRICA\n")
-    r3.bold = True
-    r3.font.size = Pt(12)
-    r3.font.color.rgb = RGBColor(0x11, 0x18, 0x27)
-    
-    p_meta = doc.add_paragraph()
-    p_meta.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    p_meta.paragraph_format.space_after = Pt(8)
-    fecha_hoy = datetime.date.today().strftime('%d/%m/%Y')
-    r_meta = p_meta.add_run(f"Fecha de emisión: {fecha_hoy} | Folio Oficial: SGT-GAS-PIEZO-{clave_acuifero}-{datetime.date.today().year}")
-    r_meta.font.size = Pt(8.5)
-    r_meta.font.italic = True
-    r_meta.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
-
-    # 1. Identificación
-    _agregar_seccion_dictamen(doc, "1", "Identificación Oficial del Acuífero")
-    t1 = doc.add_table(rows=3, cols=4)
-    _estilizar_tabla_dictamen(t1)
-    filas_t1 = [
-        [("Clave Oficial:", True, "C0D7EE", "244062"), (str(clave_acuifero), False, None, "111827"), ("Nombre Oficial:", True, "C0D7EE", "244062"), (str(nombre_acuifero), True, None, "111827")],
-        [("Entidad Federativa:", True, "C0D7EE", "244062"), (str(estado_acuifero or "N/D"), False, None, "111827"), ("Superficie Oficial:", True, "C0D7EE", "244062"), (f"{float(area_km2):,.2f} km²", False, None, "111827")],
-        [("Estatus Operativo:", True, "C0D7EE", "244062"), ("Red Piezométrica Activa", False, None, "059669"), ("Marco Normativo:", True, "C0D7EE", "244062"), ("NOM-011-CONAGUA-2015", False, None, "111827")]
-    ]
-    for r_i, fila in enumerate(filas_t1):
-        for c_i, (txt, neg, bg, col) in enumerate(fila):
-            _formatear_celda_dictamen(t1.cell(r_i, c_i), txt, fondo_hex=bg, negrita=neg, tamano_pt=9, color_hex=col)
-
-    # 2. Salud de la Red Piezométrica
-    _agregar_seccion_dictamen(doc, "2", "Diagnóstico de Salud y Operatividad de la Red Piezométrica")
-    total_pozos = 0
-    pozos_activos = 0
-    pct_activos = 0.0
-    densidad_str = "N/D"
-    media_prof_str = "N/D"
-    media_elev_str = "N/D"
-    periodo_str = "N/D"
-
-    if df_piezo is not None and not df_piezo.empty:
-        total_pozos = df_piezo['Pozo'].nunique() if 'Pozo' in df_piezo.columns else len(df_piezo)
-        if 'Año' in df_piezo.columns:
-            a_min = int(df_piezo['Año'].min())
-            a_max = int(df_piezo['Año'].max())
-            periodo_str = f"{a_min} – {a_max}"
-            pozos_activos = df_piezo[df_piezo['Año'] >= (a_max - 3)]['Pozo'].nunique() if 'Pozo' in df_piezo.columns else 0
-            pct_activos = (pozos_activos / total_pozos * 100.0) if total_pozos > 0 else 0.0
-        if area_km2 > 0 and pozos_activos > 0:
-            densidad_val = area_km2 / pozos_activos
-            densidad_str = f"1 pozo / {densidad_val:.1f} km²"
-        if 'Prof_NE_m' in df_piezo.columns:
-            m_p = df_piezo['Prof_NE_m'].dropna().mean()
-            if pd.notna(m_p): media_prof_str = f"{float(m_p):.2f} m.b.n.s."
-        if 'Elev_NE_msnm' in df_piezo.columns:
-            m_e = df_piezo['Elev_NE_msnm'].dropna().mean()
-            if pd.notna(m_e): media_elev_str = f"{float(m_e):.2f} m.s.n.m."
-
-    t2 = doc.add_table(rows=4, cols=4)
-    _estilizar_tabla_dictamen(t2)
-    filas_t2 = [
-        [("Pozos Registrados (Censo):", True, "C0D7EE", "244062"), (f"{total_pozos} aprovechamientos", False, None, "111827"), ("Pozos Activos (≤ 3 años):", True, "C0D7EE", "244062"), (f"{pozos_activos} ({pct_activos:.0f}% operatividad)", True, None, "059669" if pct_activos >= 70 else "B91C1C")],
-        [("Pozos Desatendidos:", True, "C0D7EE", "244062"), (f"{total_pozos - pozos_activos} pozos", False, None, "B91C1C" if (total_pozos - pozos_activos) > 0 else "111827"), ("Densidad de Observación:", True, "C0D7EE", "244062"), (densidad_str, False, None, "111827")],
-        [("Nivel Estático Promedio:", True, "C0D7EE", "244062"), (media_prof_str, False, None, "111827"), ("Elevación Piezométrica Media:", True, "C0D7EE", "244062"), (media_elev_str, False, None, "111827")],
-        [("Período de Registro:", True, "C0D7EE", "244062"), (periodo_str, False, None, "111827"), ("Estándar Normativo Requerido:", True, "C0D7EE", "244062"), ("1 pozo / 50–100 km²", False, None, "64748B")]
-    ]
-    for r_i, fila in enumerate(filas_t2):
-        for c_i, (txt, neg, bg, col) in enumerate(fila):
-            _formatear_celda_dictamen(t2.cell(r_i, c_i), txt, fondo_hex=bg, negrita=neg, tamano_pt=9, color_hex=col)
-
-    # 3. REPDA
-    _agregar_seccion_dictamen(doc, "3", "Derechos de Extracción de Aguas Subterráneas (REPDA Oficial)")
-    if resumen_repda and resumen_repda.get("volumen_total_hm3", 0.0) > 0:
-        vol_tot = resumen_repda.get("volumen_total_hm3", 0.0)
-        vol_m3 = resumen_repda.get("volumen_total_m3", vol_tot * 1e6)
-        total_aprov = resumen_repda.get("total_aprovechamientos", 0)
-        uso_pred = resumen_repda.get("uso_predominante", "N/D")
-        pct_pred = resumen_repda.get("pct_predominante", 0.0)
-
-        t3_res = doc.add_table(rows=2, cols=4)
-        _estilizar_tabla_dictamen(t3_res)
-        filas_t3_res = [
-            [("Volumen Total Concesionado:", True, "C0D7EE", "244062"), (f"{vol_tot:,.3f} hm³/año", True, None, "111827"), ("Equivalente en m³/año:", True, "C0D7EE", "244062"), (f"{vol_m3:,.0f} m³/año", False, None, "111827")],
-            [("Aprovechamientos Georreferenciados:", True, "C0D7EE", "244062"), (f"{total_aprov:,} pozos", False, None, "111827"), ("Uso Predominante:", True, "C0D7EE", "244062"), (f"{uso_pred} ({pct_pred:.1f}%)", True, None, "2563EB")]
-        ]
-        for r_i, fila in enumerate(filas_t3_res):
-            for c_i, (txt, neg, bg, col) in enumerate(fila):
-                _formatear_celda_dictamen(t3_res.cell(r_i, c_i), txt, fondo_hex=bg, negrita=neg, tamano_pt=9, color_hex=col)
-
-        df_usos = resumen_repda.get("df_usos", pd.DataFrame())
-        if not df_usos.empty:
-            p_sub = doc.add_paragraph()
-            p_sub.paragraph_format.space_before = Pt(6)
-            p_sub.paragraph_format.space_after = Pt(2)
-            r_sub = p_sub.add_run("Distribución de la Extracción por Tipo de Uso Consuntivo:")
-            r_sub.font.size = Pt(9.5)
-            r_sub.font.bold = True
-            r_sub.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
-
-            t3_tab = doc.add_table(rows=len(df_usos) + 2, cols=4)
-            _estilizar_tabla_dictamen(t3_tab)
-            headers = ["Uso Consuntivo", "Volumen (hm³/año)", "Volumen (m³/año)", "Participación (%)"]
-            for c_i, h in enumerate(headers):
-                _formatear_celda_dictamen(t3_tab.cell(0, c_i), h, fondo_hex="244062", negrita=True, tamano_pt=9, color_hex="FFFFFF", alineacion=WD_ALIGN_PARAGRAPH.CENTER)
-
-            for r_idx, (_, row_u) in enumerate(df_usos.iterrows(), start=1):
-                u_nom = str(row_u['Uso'])
-                v_h = float(row_u['Volumen_hm3'])
-                v_m = float(row_u['Volumen_m3'])
-                p_v = float(row_u['Pct_Volumen'])
-                bg_row = "F8FAFC" if (r_idx % 2 == 1) else None
-                _formatear_celda_dictamen(t3_tab.cell(r_idx, 0), u_nom, fondo_hex=bg_row, negrita=False, tamano_pt=9, color_hex="1E293B")
-                _formatear_celda_dictamen(t3_tab.cell(r_idx, 1), f"{v_h:,.3f}", fondo_hex=bg_row, negrita=False, tamano_pt=9, color_hex="1E293B", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-                _formatear_celda_dictamen(t3_tab.cell(r_idx, 2), f"{v_m:,.0f}", fondo_hex=bg_row, negrita=False, tamano_pt=9, color_hex="1E293B", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-                _formatear_celda_dictamen(t3_tab.cell(r_idx, 3), f"{p_v:.1f}%", fondo_hex=bg_row, negrita=False, tamano_pt=9, color_hex="1E293B", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-
-            tot_idx = len(df_usos) + 1
-            _formatear_celda_dictamen(t3_tab.cell(tot_idx, 0), "TOTAL ACUÍFERO", fondo_hex="C0D7EE", negrita=True, tamano_pt=9, color_hex="244062")
-            _formatear_celda_dictamen(t3_tab.cell(tot_idx, 1), f"{vol_tot:,.3f}", fondo_hex="C0D7EE", negrita=True, tamano_pt=9, color_hex="244062", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-            _formatear_celda_dictamen(t3_tab.cell(tot_idx, 2), f"{vol_m3:,.0f}", fondo_hex="C0D7EE", negrita=True, tamano_pt=9, color_hex="244062", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-            _formatear_celda_dictamen(t3_tab.cell(tot_idx, 3), "100.0%", fondo_hex="C0D7EE", negrita=True, tamano_pt=9, color_hex="244062", alineacion=WD_ALIGN_PARAGRAPH.RIGHT)
-    else:
-        p_no_repda = doc.add_paragraph()
-        p_no_repda.paragraph_format.space_before = Pt(4)
-        p_no_repda.add_run("No se localizaron títulos de concesión en el Registro Público de Derechos de Agua (REPDA) para esta demarcación geohidrológica.").italic = True
-
-    # 4. Auditoría Territorial y Zonas Ciegas
-    _agregar_seccion_dictamen(doc, "4", "Auditoría Territorial y Detección de Zonas Ciegas")
-    if resumen_cobertura:
-        t4 = doc.add_table(rows=3, cols=4)
-        _estilizar_tabla_dictamen(t4)
-        a_cub = resumen_cobertura.get('area_cubierta_km2', 0.0)
-        p_cub = resumen_cobertura.get('pct_cubierta', 0.0)
-        a_cie = resumen_cobertura.get('area_ciega_km2', 0.0)
-        p_cie = resumen_cobertura.get('pct_ciega', 0.0)
-        n_prop = len(resumen_cobertura.get('df_propuestas', [])) if isinstance(resumen_cobertura.get('df_propuestas'), pd.DataFrame) else resumen_cobertura.get('n_propuestos', 0)
-        calif = resumen_cobertura.get('diagnostico', resumen_cobertura.get('calificacion', 'En Evaluación'))
-
-        filas_t4 = [
-            [("Radio de Cobertura Representativo:", True, "C0D7EE", "244062"), ("5.0 km", False, None, "111827"), ("Calificación Territorial:", True, "C0D7EE", "244062"), (str(calif), True, None, "059669" if p_cub >= 70 else "B91C1C")],
-            [("Superficie con Cobertura Activa:", True, "C0D7EE", "244062"), (f"{a_cub:,.1f} km² ({p_cub:.1f}%)", True, None, "059669"), ("Superficie en Zona Ciega (Sin Monitoreo):", True, "C0D7EE", "244062"), (f"{a_cie:,.1f} km² ({p_cie:.1f}%)", True, None, "B91C1C")],
-            [("Pozos Estratégicos Propuestos:", True, "C0D7EE", "244062"), (f"{n_prop} piezómetros sugeridos", True, None, "2563EB"), ("Impacto Geostadístico:", True, "C0D7EE", "244062"), ("Alta incertidumbre en zonas ciegas", False, None, "64748B")]
-        ]
-        for r_i, fila in enumerate(filas_t4):
-            for c_i, (txt, neg, bg, col) in enumerate(fila):
-                _formatear_celda_dictamen(t4.cell(r_i, c_i), txt, fondo_hex=bg, negrita=neg, tamano_pt=9, color_hex=col)
-    else:
-        p_cob_nd = doc.add_paragraph()
-        p_cob_nd.paragraph_format.space_before = Pt(4)
-        p_cob_nd.add_run("Auditoría territorial ejecutada a partir de los puntos piezométricos georreferenciados disponibles en el modelo geostadístico.").italic = True
-
-    # 5. Dinámica de Flujo y Cambio de Almacenamiento
-    _agregar_seccion_dictamen(doc, "5", "Dinámica Hidráulica y Balance de Almacenamiento (NOM-011-CONAGUA-2015)")
-    if resumen_delta_v:
-        dV_hm3 = resumen_delta_v.get("delta_V_hm3", 0.0)
-        tasa_hm3 = resumen_delta_v.get("tasa_V_anual_hm3", 0.0)
-        sy_val = resumen_delta_v.get("sy", 0.10)
-        per_str = resumen_delta_v.get("periodo", "Período Evaluado")
-
-        t5 = doc.add_table(rows=2, cols=4)
-        _estilizar_tabla_dictamen(t5)
-        color_v = "059669" if dV_hm3 >= 0 else "B91C1C"
-        filas_t5 = [
-            [("Cambio de Almacenamiento (ΔV):", True, "C0D7EE", "244062"), (f"{dV_hm3:+,.2f} hm³", True, None, color_v), ("Tasa Anual de Variación:", True, "C0D7EE", "244062"), (f"{tasa_hm3:+,.2f} hm³/año", True, None, color_v)],
-            [("Coeficiente de Almacenamiento (Sy):", True, "C0D7EE", "244062"), (f"{sy_val:.3f}", False, None, "111827"), ("Período de Análisis:", True, "C0D7EE", "244062"), (str(per_str), False, None, "111827")]
-        ]
-        for r_i, fila in enumerate(filas_t5):
-            for c_i, (txt, neg, bg, col) in enumerate(fila):
-                _formatear_celda_dictamen(t5.cell(r_i, c_i), txt, fondo_hex=bg, negrita=neg, tamano_pt=9, color_hex=col)
-
-    # Evaluación de Darcy
-    p_darcy = doc.add_paragraph()
-    p_darcy.paragraph_format.space_before = Pt(6)
-    p_darcy.paragraph_format.space_after = Pt(2)
-    if t_darcy > 0:
-        r_d = p_darcy.add_run(f"• Hidráulica de Darcy Parametrizada: Se incorporó una Transmisividad representativa de T = {t_darcy:,.1f} m²/día. El caudal unitario subterráneo estimado (q = T · i) se calcula a lo largo de las trayectorias preferenciales y transectos de flujo.")
-        r_d.font.size = Pt(9)
-        r_d.font.italic = True
-    else:
-        r_d = p_darcy.add_run("• Criterio Hidráulico en Ausencia de Transmisividad (T): Al no disponerse de pruebas de bombeo calibradas en toda la malla, el análisis físico se fundó en el tensor de gradientes hidráulicos equipotenciales (i = -∇h). Este método identifica de forma rigurosa la dirección ortogonal de las líneas de corriente, las divisorias piezométricas y los conos de abatimiento inducidos por concentración de bombeo.")
-        r_d.font.size = Pt(9)
-        r_d.font.italic = True
-
-    # 6. Conclusiones y Recomendaciones
-    _agregar_seccion_dictamen(doc, "6", "Conclusiones y Recomendaciones Geohidrológicas")
-    recs = [
-        "1. Priorizar la perforación e instrumentación de pozos de observación en las zonas ciegas territoriales identificadas, a fin de mitigar la incertidumbre en la interpolación geostadística por Kriging Ordinario.",
-        "2. Reactivar el programa de medición piezométrica en los pozos desatendidos con más de 3 años de inactividad, restaurando la representatividad histórica de la serie de tiempo.",
-        "3. Establecer monitoreo telemétrico continuo automatizado con transductores piezoresistivos en los sectores con mayor abatimiento piezométrico y mayor densidad de concesiones REPDA.",
-        "4. Realizar pruebas de bombeo escalonadas y de gasto constante para calibrar localmente la transmisividad y el coeficiente de almacenamiento (Sy).",
-        "5. Integrar los resultados del presente dictamen a los estudios técnicos oficiales de actualización de disponibilidad media anual bajo la NOM-011-CONAGUA-2015."
-    ]
-    for rec in recs:
-        p_item = doc.add_paragraph()
-        p_item.paragraph_format.space_before = Pt(2)
-        p_item.paragraph_format.space_after = Pt(2)
-        r_item = p_item.add_run(rec)
-        r_item.font.size = Pt(9)
-        r_item.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
-
-    # Pie de página / Certificación
-    p_cert = doc.add_paragraph()
-    p_cert.paragraph_format.space_before = Pt(16)
-    p_cert.paragraph_format.space_after = Pt(2)
-    p_cert.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r_cert = p_cert.add_run("_____________________________________________________\nDIRECCIÓN DE EVALUACIÓN Y MONITOREO GEOHIDROLÓGICO\nCOMISIÓN NACIONAL DEL AGUA")
-    r_cert.font.size = Pt(8.5)
-    r_cert.font.bold = True
-    r_cert.font.color.rgb = RGBColor(0x69, 0x1C, 0x32)
-
-    try:
-        activar_ortografia_y_gramatica_es_mx(doc)
-    except Exception:
-        pass
-
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+    return evaluar_validacion_cruzada_loocv_core(df_puntos, var_nombre)
 
 # =======================================================
 # 📊 8. EJE 1: SALUD E INVENTARIO DE LA RED
@@ -3172,12 +1516,178 @@ with st.container(border=True):
 st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 
 # =======================================================
+# 🎯 INCISO C: DIAGNÓSTICO DE ZONAS CIEGAS Y COBERTURA DE LA RED
+# =======================================================
+@st.cache_data(show_spinner=False, max_entries=3, ttl=1800)
+def _calcular_cobertura_cache(df_coords, radio_km, _geom_acuifero, geom_wkb: bytes, min_area_vacio_km2: float = 25.0):
+    return _calcular_cobertura_impl(df_coords, radio_km, _geom_acuifero, min_area_vacio_km2=min_area_vacio_km2)
+
+
+def calcular_cobertura_y_zonas_ciegas(df_pozos, radio_km, geom_acuifero, min_area_vacio_km2=25.0):
+    if geom_acuifero is None or geom_acuifero.is_empty:
+        return None
+    if df_pozos is not None and isinstance(df_pozos, pd.DataFrame) and not df_pozos.empty and {'Longitud', 'Latitud'}.issubset(df_pozos.columns):
+        df_coords = df_pozos[['Longitud', 'Latitud']].dropna().drop_duplicates().copy()
+    else:
+        df_coords = pd.DataFrame(columns=['Longitud', 'Latitud'])
+    return _calcular_cobertura_cache(
+        df_coords,
+        float(radio_km),
+        geom_acuifero,
+        geom_acuifero.wkb,
+        float(min_area_vacio_km2),
+    )
+
+
+def _calcular_cobertura_impl(df_pozos, radio_km, geom_acuifero, min_area_vacio_km2=25.0):
+    import pyproj
+    from shapely.geometry import Polygon
+
+    if geom_acuifero is None or geom_acuifero.is_empty:
+        return None
+
+    centro_lon = float(geom_acuifero.centroid.x)
+    centro_lat = float(geom_acuifero.centroid.y)
+
+    utm_zone = int((centro_lon + 180) / 6) + 1
+    epsg_utm = 32600 + utm_zone if centro_lat >= 0 else 32700 + utm_zone
+
+    to_utm = pyproj.Transformer.from_crs('EPSG:4326', f'EPSG:{epsg_utm}', always_xy=True).transform
+    to_wgs = pyproj.Transformer.from_crs(f'EPSG:{epsg_utm}', 'EPSG:4326', always_xy=True).transform
+
+    try:
+        poly_acuifero_utm = _reproyectar_geometria_pyproj(geom_acuifero, to_utm)
+    except Exception:
+        return None
+
+    area_total_km2 = float(poly_acuifero_utm.area / 1e6)
+    if area_total_km2 <= 0:
+        return None
+
+    radio_m = float(radio_km) * 1000.0
+    bufs_utm_list = []
+
+    df_unicos = df_pozos.dropna(subset=['Longitud', 'Latitud']).drop_duplicates(subset=['Longitud', 'Latitud']) if (df_pozos is not None and isinstance(df_pozos, pd.DataFrame) and not df_pozos.empty) else pd.DataFrame()
+
+    if df_unicos.empty:
+        # Acuífero sin red oficial: 100% zona ciega, malla regular óptima de pozos propuestos
+        cubierta_utm = Polygon()
+        ciega_utm = poly_acuifero_utm
+        area_cubierta_km2 = 0.0
+        area_ciega_km2 = area_total_km2
+        pct_cubierta = 0.0
+        pct_ciega = 100.0
+        cubierta_wgs = None
+        ciega_wgs = geom_acuifero
+        df_propuestas, _ = generar_propuesta_red_inicial(geom_acuifero, radio_km=radio_km)
+    else:
+        lons_u = pd.to_numeric(df_unicos['Longitud'], errors='coerce').to_numpy(dtype=np.float64)
+        lats_u = pd.to_numeric(df_unicos['Latitud'], errors='coerce').to_numpy(dtype=np.float64)
+        mask_u = np.isfinite(lons_u) & np.isfinite(lats_u) & (-90.0 <= lats_u) & (lats_u <= 90.0) & (-180.0 <= lons_u) & (lons_u <= 180.0)
+        if np.any(mask_u):
+            ux_pts, uy_pts = to_utm(lons_u[mask_u], lats_u[mask_u])
+            pts_pozos_utm = list(shapely.points(ux_pts, uy_pts))
+            bufs_utm_list = list(shapely.buffer(pts_pozos_utm, radio_m, quad_segs=16))
+        else:
+            pts_pozos_utm = []
+            bufs_utm_list = []
+
+        union_bufs_utm = shapely.unary_union(bufs_utm_list) if bufs_utm_list else Polygon()
+
+        try:
+            cubierta_utm = poly_acuifero_utm.intersection(union_bufs_utm)
+        except Exception:
+            cubierta_utm = Polygon()
+
+        try:
+            ciega_utm = poly_acuifero_utm.difference(union_bufs_utm)
+        except Exception:
+            ciega_utm = Polygon()
+
+        area_cubierta_km2 = float(cubierta_utm.area / 1e6) if (cubierta_utm and not cubierta_utm.is_empty) else 0.0
+        area_ciega_km2 = float(ciega_utm.area / 1e6) if (ciega_utm and not ciega_utm.is_empty) else 0.0
+
+        pct_cubierta = (area_cubierta_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
+        pct_ciega = (area_ciega_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
+
+        cubierta_wgs = _reproyectar_geometria_pyproj(cubierta_utm, to_wgs) if (cubierta_utm and not cubierta_utm.is_empty) else None
+        ciega_wgs = _reproyectar_geometria_pyproj(ciega_utm, to_wgs) if (ciega_utm and not ciega_utm.is_empty) else None
+
+        propuestas = []
+        if ciega_utm and not ciega_utm.is_empty:
+            geoms_ciegas = [ciega_utm] if ciega_utm.geom_type == 'Polygon' else [g for g in ciega_utm.geoms if g.geom_type in ['Polygon', 'MultiPolygon']]
+            geoms_ordenadas = sorted(geoms_ciegas, key=lambda g: g.area, reverse=True)
+
+            idx_p = 1
+            for g_vacio in geoms_ordenadas:
+                a_vacio_km2 = float(g_vacio.area / 1e6)
+                if a_vacio_km2 >= float(min_area_vacio_km2):
+                    p_rep_utm = g_vacio.representative_point()
+                    rep_lon, rep_lat = to_wgs(float(p_rep_utm.x), float(p_rep_utm.y))
+
+                    d_min_m = min([p_rep_utm.distance(p_exist) for p_exist in pts_pozos_utm]) if pts_pozos_utm else 0.0
+                    d_min_km = d_min_m / 1000.0
+
+                    if a_vacio_km2 >= 150.0 or d_min_km >= radio_km * 2.5:
+                        prioridad = "Muy Alta"
+                    elif a_vacio_km2 >= 75.0 or d_min_km >= radio_km * 1.8:
+                        prioridad = "Alta"
+                    elif a_vacio_km2 >= 35.0:
+                        prioridad = "Media"
+                    else:
+                        prioridad = "Moderada"
+
+                    propuestas.append({
+                        'ID': f"PROP-{idx_p:02d}",
+                        'Longitud': round(float(rep_lon), 5),
+                        'Latitud': round(float(rep_lat), 5),
+                        'Area_Vacio_km2': round(a_vacio_km2, 1),
+                        'Dist_Pozo_km': round(d_min_km, 1),
+                        'Prioridad': prioridad
+                    })
+                    idx_p += 1
+
+        df_propuestas = pd.DataFrame(propuestas)
+
+    n_pozos = len(df_unicos)
+    densidad_pozos_1000km2 = (n_pozos / area_total_km2 * 1000.0) if area_total_km2 > 0 else 0.0
+    km2_por_pozo = (area_total_km2 / n_pozos) if n_pozos > 0 else 0.0
+
+    if pct_cubierta >= 70.0:
+        diagnostico_txt = "Cobertura Alta (Suficiente)"
+        color_diag = "#166534"
+    elif pct_cubierta >= 45.0:
+        diagnostico_txt = "Cobertura Moderada (Aceptable)"
+        color_diag = "#b45309"
+    else:
+        diagnostico_txt = "Cobertura Deficiente (Crítica)"
+        color_diag = "#991b1b"
+
+    return {
+        'area_total_km2': area_total_km2,
+        'area_cubierta_km2': area_cubierta_km2,
+        'area_ciega_km2': area_ciega_km2,
+        'pct_cubierta': pct_cubierta,
+        'pct_ciega': pct_ciega,
+        'n_pozos': n_pozos,
+        'densidad_1000km2': densidad_pozos_1000km2,
+        'km2_por_pozo': km2_por_pozo,
+        'diagnostico': diagnostico_txt,
+        'color_diagnostico': color_diag,
+        'cubierta_wgs': cubierta_wgs,
+        'ciega_wgs': ciega_wgs,
+        'df_propuestas': df_propuestas,
+        'epsg_utm': epsg_utm,
+        'radio_km': float(radio_km),
+    }
+
+# =======================================================
 # 📋 8.1 GENERADOR DE DICTAMEN TÉCNICO OFICIAL (.DOCX)
 # =======================================================
 with st.expander("📋 Dictamen Geohidrológico y Ficha Técnica Oficial (.docx)", expanded=False):
     col_d1, col_d2 = st.columns([3, 1])
     with col_d1:
-        st.markdown(f"""
+        st.markdown("""
         <div style="font-size:12.5px; color:#334155; line-height:1.5;">
             <b>Emisión Institucional CONAGUA / Gerencia de Aguas Subterráneas</b><br>
             Genera un informe pericial y dictamen técnico en formato <b>Microsoft Word (.docx)</b> conforme a los lineamientos
@@ -3188,45 +1698,74 @@ with st.expander("📋 Dictamen Geohidrológico y Ficha Técnica Oficial (.docx)
         """, unsafe_allow_html=True)
     with col_d2:
         try:
-            res_repda_doc = cargar_resumen_repda(clave_actual)
-            res_cob_doc = st.session_state.get(f"res_cob_{clave_actual}")
-            if not res_cob_doc and poligono_oficial_geom is not None and df_ac is not None and not df_ac.empty:
-                try:
-                    res_cob_doc = calcular_cobertura_y_zonas_ciegas(df_ac, radio_km=5.0, geom_acuifero=poligono_oficial_geom)
-                except Exception:
-                    res_cob_doc = None
-            
-            res_dv_doc = st.session_state.get(f"res_dv_{clave_actual}")
-            t_darcy_doc = float(st.session_state.get("input_transmisividad_darcy", 0.0) or 0.0)
-
             fecha_doc_str = datetime.date.today().strftime('%Y%m%d')
-            bytes_dictamen = generar_docx_dictamen_piezometrico(
-                clave_acuifero=clave_actual,
-                nombre_acuifero=nombre_actual,
-                estado_acuifero=st.session_state.get("piezo_sel_edo", "N/D"),
-                area_km2=float(area_actual),
-                df_piezo=df_ac,
-                poligono_geom=poligono_oficial_geom,
-                t_darcy=t_darcy_doc,
-                resumen_repda=res_repda_doc,
-                resumen_cobertura=res_cob_doc,
-                resumen_delta_v=res_dv_doc
-            )
+            t_darcy_doc = float(st.session_state.get("input_transmisividad_darcy", 0.0) or 0.0)
+            clave_doc_ss = f"doc_listo_piezo_{clave_actual}"
+            firma_doc_ss = f"doc_listo_firma_{clave_actual}"
+            firma_doc_act = f"{clave_actual}|{len(df_ac)}|{t_darcy_doc}"
+            if st.session_state.get(firma_doc_ss) != firma_doc_act:
+                st.session_state.pop(clave_doc_ss, None)
 
-            st.download_button(
-                label="📥 Descargar Dictamen Word (.docx)",
-                data=bytes_dictamen,
-                file_name=f"Dictamen_Geohidrologico_{clave_actual}_{fecha_doc_str}.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True
-            )
+            if st.session_state.get(clave_doc_ss) is None:
+                if st.button("📋 Preparar Dictamen Word (.docx)", type="primary", width="stretch", key=f"btn_prep_doc_{clave_actual}"):
+                    with st.spinner("Generando dictamen técnico oficial (.docx)..."):
+                        res_repda_doc = cargar_resumen_repda(clave_actual)
+                        res_cob_doc = st.session_state.get(f"res_cob_{clave_actual}")
+                        if not res_cob_doc and poligono_oficial_geom is not None and df_ac is not None and not df_ac.empty:
+                            try:
+                                res_cob_doc = calcular_cobertura_y_zonas_ciegas(df_ac, radio_km=5.0, geom_acuifero=poligono_oficial_geom)
+                            except Exception:
+                                res_cob_doc = None
+                        res_dv_doc = st.session_state.get(f"res_dv_{clave_actual}")
+                        st.session_state[clave_doc_ss] = generar_docx_dictamen_piezometrico(
+                            clave_acuifero=clave_actual,
+                            nombre_acuifero=nombre_actual,
+                            estado_acuifero=st.session_state.get("piezo_sel_edo", "N/D"),
+                            area_km2=float(area_actual),
+                            df_piezo=df_ac,
+                            poligono_geom=poligono_oficial_geom,
+                            t_darcy=t_darcy_doc,
+                            resumen_repda=res_repda_doc,
+                            resumen_cobertura=res_cob_doc,
+                            resumen_delta_v=res_dv_doc,
+                        )
+                        st.session_state[firma_doc_ss] = firma_doc_act
+                        st.rerun()
+            else:
+                st.download_button(
+                    label="📥 Descargar Dictamen Word (.docx)",
+                    data=st.session_state[clave_doc_ss],
+                    file_name=f"Dictamen_Geohidrologico_{clave_actual}_{fecha_doc_str}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    width="stretch",
+                )
         except Exception as e_doc:
             st.warning(f"Dictamen en preparación ({e_doc})")
+
+
+def _calcular_pendiente_anual_piezo(df_serie: pd.DataFrame, col_val: str):
+    """Promedia por año para evitar ajuste singular/sesgado con mediciones estacionales repetidas."""
+    if df_serie is None or df_serie.empty or "Año" not in df_serie.columns or col_val not in df_serie.columns:
+        return None
+    df_tmp = df_serie[["Año", col_val]].copy()
+    df_tmp["Año"] = pd.to_numeric(df_tmp["Año"], errors="coerce")
+    df_tmp[col_val] = pd.to_numeric(df_tmp[col_val], errors="coerce")
+    df_tmp = df_tmp.dropna(subset=["Año", col_val])
+    if df_tmp.empty:
+        return None
+    df_anual = df_tmp.groupby("Año", as_index=False)[col_val].mean().sort_values("Año")
+    if len(df_anual) < 2:
+        return None
+    anios_u = df_anual["Año"].to_numpy(dtype=float)
+    if np.var(anios_u) <= 0:
+        return None
+    vals_u = df_anual[col_val].to_numpy(dtype=float)
+    return float(np.polyfit(anios_u, vals_u, 1)[0])
 
 st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 
 if df_ac.empty:
-    st.markdown(f"""
+    st.markdown("""
         <div style="background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%); border-left: 5px solid #0284c7; padding: 12px 18px; border-radius: 6px; margin-bottom: 12px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);">
             <div style="display:flex; align-items:center; gap:12px;">
                 <span style="font-size:24px;">📡</span>
@@ -3257,9 +1796,9 @@ with tab_mapa:
                 <div style="background-color: #f8fafc; border-left: 4px solid #691C32; padding: 16px 20px; border-radius: 6px; margin: 15px 0;">
                     <h4 style="color: #691C32; margin: 0 0 6px 0;">📡 Acuífero sin mediciones piezométricas oficiales vigentes</h4>
                     <p style="margin: 0; color: #475569; font-size: 13.5px; line-height: 1.5;">
-                        El acuífero <b>{clave_actual} - {nombre_actual}</b> no cuenta con registros históricos en la base nacional de CONAGUA para calcular Kriging Ordinario, curvas equipotenciales ni vectores de flujo.<br>
+                        El acuífero <b>{html.escape(str(clave_actual))} - {html.escape(str(nombre_actual))}</b> no cuenta con registros históricos en la base nacional de CONAGUA para calcular Kriging Ordinario, curvas equipotenciales ni vectores de flujo.<br>
                         👉 Para consultar el análisis territorial completo, capas de <b>Geología SGM</b>, <b>Concesiones REPDA</b> y las <b>Herramientas de Dibujo y Medición SIG</b>, ingresa a la pestaña <b>"🎯 Cobertura y Zonas Ciegas"</b>.<br>
-                        👉 Si cuentas con mediciones de campo de este acuífero, puedes cargarlas en el panel lateral (<b>"📥 Mediciones Locales de Campo"</b>) para activar este análisis de inmediato.
+                        👉 También puedes superponer pozos o puntos de referencia propios desde el panel lateral (<b>"📍 Puntos de Referencia / Pozos"</b>).
                     </p>
                 </div>
             """, unsafe_allow_html=True)
@@ -3312,9 +1851,13 @@ with tab_mapa:
         modo_sync_cod = "interpolado" if "Interpolación" in modo_sync else "estricto"
         df_ultimo = obtener_red_sincronizada(df_ac, anio_sel, var_nombre=var_real, modo=modo_sync_cod, ventana_tolerancia=3)
 
-        df_ranking_loocv, modelo_optimo_sugerido, detalles_loocv = None, None, None
-        if not df_ultimo.empty and len(df_ultimo) >= 4:
-            df_ranking_loocv, modelo_optimo_sugerido, detalles_loocv = evaluar_validacion_cruzada_loocv(df_ultimo, var_real)
+        clave_loocv_ctx = f"{clave_actual}_{anio_sel}_{var_real}_{modo_sync_cod}_{len(df_ultimo)}"
+        cache_loocv = st.session_state.get("loocv_resultados", {})
+        entry_loocv = cache_loocv.get(clave_loocv_ctx)
+        if entry_loocv:
+            df_ranking_loocv, modelo_optimo_sugerido, detalles_loocv = entry_loocv
+        else:
+            df_ranking_loocv, modelo_optimo_sugerido, detalles_loocv = None, None, None
 
         if not df_ultimo.empty:
             media_val = float(df_ultimo[var_real].mean())
@@ -3330,13 +1873,15 @@ with tab_mapa:
             n_recup = 0
             for _, r_p in df_ultimo.iterrows():
                 df_hist_p = df_ac[df_ac['Pozo'].astype(str) == str(r_p['Pozo'])]
-                if len(df_hist_p) >= 2:
-                    slope = np.polyfit(df_hist_p['Año'], df_hist_p['Profundidad_NE'], 1)[0]
-                    if slope > 0.1: n_abat += 1
-                    elif slope < -0.1: n_recup += 1
+                slope = _calcular_pendiente_anual_piezo(df_hist_p, 'Profundidad_NE')
+                if slope is not None:
+                    if slope > 0.1:
+                        n_abat += 1
+                    elif slope < -0.1:
+                        n_recup += 1
 
-            rmse_card = f"{df_ranking_loocv.iloc[0]['RMSE (m)']:.2f} m" if df_ranking_loocv is not None and not df_ranking_loocv.empty else "N/A"
-            r2_card = f"R²: {df_ranking_loocv.iloc[0]['R²']:.3f}" if df_ranking_loocv is not None and not df_ranking_loocv.empty else "N/A"
+            rmse_card = f"{df_ranking_loocv.iloc[0]['RMSE (m)']:.2f} m" if df_ranking_loocv is not None and not df_ranking_loocv.empty else "Bajo demanda"
+            r2_card = f"R²: {df_ranking_loocv.iloc[0]['R²']:.3f}" if df_ranking_loocv is not None and not df_ranking_loocv.empty else "Ver pestaña LOOCV"
 
             with st.container(border=True):
                 m1, m2, m3, m4 = st.columns(4)
@@ -3362,8 +1907,8 @@ with tab_mapa:
                 m4.metric(
                     "Ajuste LOOCV Óptimo",
                     rmse_card,
-                    f"Modelo: {modelo_optimo_sugerido.split(' ')[0] if modelo_optimo_sugerido else 'N/A'} ({r2_card})",
-                    help="Precisión del modelo con menor error cuadrático medio tras validación cruzada iterativa Leave-One-Out."
+                    f"Modelo: {modelo_optimo_sugerido.split(' ')[0]} ({r2_card})" if modelo_optimo_sugerido else r2_card,
+                    help="Precisión por validación cruzada Leave-One-Out (se calcula bajo demanda en la pestaña 🎯 Validación LOOCV o al pulsar ⚡ Óptimo)."
                 )
 
         st.markdown("<div style='margin-top: 6px;'></div>", unsafe_allow_html=True)
@@ -3375,23 +1920,40 @@ with tab_mapa:
             
             with tab_params:
                 lista_modelos = [
-                    "Esférico (spherical)", "Exponencial (exponential)", "Gaussiano (gaussian)", "Lineal (no nugget)", 
-                    "Raíz Cuadrada (square root)", "Logarítmico", "Stable (0 < k < 2)", "Cúbico"
+                    "Esférico (spherical)", "Exponencial (exponential)", "Gaussiano (gaussian)", "Lineal (no nugget)",
+                    "Efecto Hueco (hole-effect)", "Raíz Cuadrada (square root)", "Stable (0 < k < 2)"
                 ]
                 
+                _pending_mod = st.session_state.pop("_pending_sel_krig_modelo", None)
+                if _pending_mod and _pending_mod in lista_modelos:
+                    st.session_state["sel_krig_modelo"] = _pending_mod
+                    st.session_state["sel_krig_param_box"] = _pending_mod
+
                 idx_param = 0
                 if "sel_krig_modelo" in st.session_state and st.session_state["sel_krig_modelo"] in lista_modelos:
                     idx_param = lista_modelos.index(st.session_state["sel_krig_modelo"])
                 
                 st.markdown("<b style='font-size:12px; color:#1e293b;'>Modelo de Semivariograma:</b>", unsafe_allow_html=True)
                 c_mod1, c_mod2 = st.columns([2.0, 1.0])
-                param = c_mod1.selectbox("Modelo de Variograma:", lista_modelos, index=idx_param, key="sel_krig_param_box", label_visibility="collapsed")
+                if "sel_krig_param_box" in st.session_state:
+                    param = c_mod1.selectbox("Modelo de Variograma:", lista_modelos, key="sel_krig_param_box", label_visibility="collapsed")
+                else:
+                    param = c_mod1.selectbox("Modelo de Variograma:", lista_modelos, index=idx_param, key="sel_krig_param_box", label_visibility="collapsed")
                 
                 with c_mod2:
-                    if df_ranking_loocv is not None and not df_ranking_loocv.empty:
-                        if st.button("✨ Óptimo", key="btn_usar_optimo_krig", help=f"Aplicar automáticamente el semivariograma con menor RMSE ({modelo_optimo_sugerido})"):
-                            st.session_state["sel_krig_modelo"] = modelo_optimo_sugerido
-                            st.rerun()
+                    if not df_ultimo.empty and len(df_ultimo) >= 4:
+                        if df_ranking_loocv is not None and not df_ranking_loocv.empty:
+                            if st.button("✨ Óptimo", key="btn_usar_optimo_krig", help=f"Aplicar automáticamente el semivariograma con menor RMSE ({modelo_optimo_sugerido})"):
+                                st.session_state["_pending_sel_krig_modelo"] = modelo_optimo_sugerido
+                                st.rerun()
+                        else:
+                            if st.button("⚡ Óptimo", key="btn_calc_optimo_krig", help="Ejecutar validación cruzada LOOCV y aplicar el mejor modelo"):
+                                with st.spinner("Evaluando modelos LOOCV en UTM..."):
+                                    res_l = evaluar_validacion_cruzada_loocv(df_ultimo, var_real)
+                                _guardar_loocv_lru(clave_loocv_ctx, res_l)
+                                if res_l and res_l[1]:
+                                    st.session_state["_pending_sel_krig_modelo"] = res_l[1]
+                                st.rerun()
 
                 if df_ranking_loocv is not None and not df_ranking_loocv.empty:
                     rmse_val = df_ranking_loocv.iloc[0]['RMSE (m)']
@@ -3440,28 +2002,69 @@ with tab_mapa:
                     c_poly1, c_poly2 = st.columns(2)
                     with c_poly1:
                         if up_geom is not None:
-                            if st.button("🚀 Cargar", use_container_width=True, type="primary", key="btn_cargar_poly"):
+                            if st.button("🚀 Cargar", width="stretch", type="primary", key="btn_cargar_poly"):
                                 try:
-                                    if up_geom.name.endswith(".zip"):
+                                    if (getattr(up_geom, "size", 0) or 0) > 50 * 1024 * 1024:
+                                        raise ValueError("El archivo de polígono supera el límite permitido de 50 MB.")
+                                    if up_geom.name.lower().endswith(".zip"):
+                                        import zipfile
                                         with tempfile.TemporaryDirectory() as tmpdir:
-                                            zip_path = os.path.join(tmpdir, "poly.zip")
-                                            with open(zip_path, "wb") as f_up: f_up.write(up_geom.read())
-                                            gdf_up = gpd.read_file(f"zip://{zip_path}")
+                                            tmp_root = Path(tmpdir).resolve()
+                                            zip_path = tmp_root / "poly.zip"
+                                            zip_path.write_bytes(up_geom.getvalue())
+                                            max_uncompressed = 120 * 1024 * 1024
+                                            total_bytes = 0
+                                            with zipfile.ZipFile(zip_path, "r") as zf:
+                                                for info in zf.infolist():
+                                                    if info.is_dir():
+                                                        continue
+                                                    raw_name = str(info.filename or "").replace("\\", "/")
+                                                    p_rel = Path(raw_name)
+                                                    if p_rel.is_absolute() or raw_name.startswith("/"):
+                                                        raise ValueError("El .zip contiene rutas absolutas no permitidas.")
+                                                    if "__MACOSX" in p_rel.parts or any(p in ("..", "") for p in p_rel.parts):
+                                                        continue
+                                                    dest = (tmp_root / p_rel).resolve()
+                                                    if not dest.is_relative_to(tmp_root):
+                                                        raise ValueError("El .zip contiene rutas fuera del directorio permitido.")
+                                                    if total_bytes + int(info.file_size or 0) > max_uncompressed:
+                                                        raise ValueError("El contenido descomprimido del .zip excede 120 MB.")
+                                                    dest.parent.mkdir(parents=True, exist_ok=True)
+                                                    with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                                                        while True:
+                                                            chunk = src_f.read(65536)
+                                                            if not chunk:
+                                                                break
+                                                            total_bytes += len(chunk)
+                                                            if total_bytes > max_uncompressed:
+                                                                raise ValueError("El contenido descomprimido del .zip excede 120 MB.")
+                                                            dst_f.write(chunk)
+                                            shps = sorted([p for p in tmp_root.rglob("*") if p.is_file() and p.suffix.lower() == ".shp"])
+                                            if not shps:
+                                                raise ValueError("El archivo .zip no contiene ningún Shapefile (.shp).")
+                                            gdf_up = gpd.read_file(shps[0])
                                     else:
                                         gdf_up = gpd.read_file(up_geom)
 
-                                    if gdf_up.crs != "EPSG:4326":
+                                    if gdf_up is None or gdf_up.empty:
+                                        raise ValueError("El archivo no contiene geometrías.")
+                                    if len(gdf_up) > 25000:
+                                        raise ValueError("La capa supera el límite de 25,000 entidades.")
+
+                                    if gdf_up.crs is None:
+                                        gdf_up = gdf_up.set_crs(epsg=4326)
+                                    elif gdf_up.crs.to_epsg() != 4326:
                                         gdf_up = gdf_up.to_crs(epsg=4326)
-                                    st.session_state["poligono_personalizado"] = gdf_up.unary_union
+                                    st.session_state["poligono_personalizado"] = gdf_up.union_all()
                                     st.success("✅ Polígono cargado.")
                                     st.rerun()
                                 except Exception as err:
                                     st.error(f"Error procesando archivo: {err}")
                         else:
-                            st.button("🚀 Cargar", use_container_width=True, type="primary", disabled=True, key="btn_cargar_poly_dis")
+                            st.button("🚀 Cargar", width="stretch", type="primary", disabled=True, key="btn_cargar_poly_dis")
                     
                     with c_poly2:
-                        st.button("🧹 Limpiar", use_container_width=True, type="secondary", key="btn_limpiar_poly", on_click=limpiar_poly)
+                        st.button("🧹 Limpiar", width="stretch", type="secondary", key="btn_limpiar_poly", on_click=limpiar_poly)
 
             with tab_vario:
                 ph_variograma = st.empty()
@@ -3480,7 +2083,7 @@ with tab_mapa:
                     geom_para_kriging = geom_activa if modo_delimitacion == "Polígono Oficial del Acuífero" else None
                     bounds_limite_hashable = geom_para_kriging.bounds if geom_para_kriging is not None else None
                     
-                    resultado_kriging = resolver_malla_kriging(
+                    resultado_kriging = resolver_malla_kriging_cache(
                         df_ultimo, var_real, param, bounds_limite=bounds_limite_hashable
                     )
                     
@@ -3495,15 +2098,7 @@ with tab_mapa:
                         
                         if modo_delimitacion == "Polígono Oficial del Acuífero" and geom_activa is not None:
                             try:
-                                if geom_activa.geom_type == 'Polygon':
-                                    path_poly = MplPath(np.array(geom_activa.exterior.coords))
-                                    inside_mask = path_poly.contains_points(pts_grid).reshape(X.shape)
-                                elif geom_activa.geom_type == 'MultiPolygon':
-                                    mask_accum = np.zeros(len(pts_grid), dtype=bool)
-                                    for poly_sub in geom_activa.geoms:
-                                        p_sub = MplPath(np.array(poly_sub.exterior.coords))
-                                        mask_accum |= p_sub.contains_points(pts_grid)
-                                    inside_mask = mask_accum.reshape(X.shape)
+                                inside_mask = _mascara_puntos_en_geometria(geom_activa, X, Y)
                             except Exception:
                                 inside_mask = None
 
@@ -3521,40 +2116,33 @@ with tab_mapa:
                         Z_masked = np.where(inside_mask, Z, np.nan)
 
                         img_kriging, vmin, vmax = render_imagen_kriging(X, Y, Z_masked, bounds)
-                        img_isolineas, geojson_iso, shp_iso_zip = render_imagen_isolineas(X, Y, Z_masked, bounds, intervalo_iso, var_real)
-                        img_flujo, geojson_flujo, shp_flujo_zip = render_imagen_vectores(X, Y, Z, grid_x, grid_y, bounds, var_real, densidad_flujo, inside_mask, transmisividad=t_darcy)
+                        img_isolineas, geojson_iso, shp_iso_zip = render_imagen_isolineas(
+                            X, Y, Z_masked, bounds, intervalo_iso, var_real, clave_actual=clave_actual
+                        )
+                        img_flujo, geojson_flujo, shp_flujo_zip = render_imagen_vectores(
+                            X, Y, Z, grid_x, grid_y, bounds, var_real, densidad_flujo, inside_mask, transmisividad=t_darcy, clave_actual=clave_actual
+                        )
 
-                        geotiff_bytes = generar_geotiff_bytes(Z_masked, bounds)
-                        mask_val = ~np.isnan(Z_masked)
-                        lons_k = np.round(X[mask_val], 6)
-                        lats_k = np.round(Y[mask_val], 6)
-                        vals_k = np.round(Z_masked[mask_val], 3)
-                        df_grid = pd.DataFrame({"LONGITUD": lons_k, "LATITUD": lats_k, "VALOR": vals_k})
-                        features_krig = [
-                            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [float(lo), float(la)]}, "properties": {"VALOR": float(vl), "VARIABLE": var_real}}
-                            for lo, la, vl in zip(lons_k, lats_k, vals_k)
-                        ]
-                        geojson_krig = json.dumps({"type": "FeatureCollection", "features": features_krig}).encode('utf-8')
-                        shp_krig_zip = empaquetar_shapefile_zip(gpd.GeoDataFrame(df_grid, geometry=[Point(xy) for xy in zip(lons_k, lats_k)], crs="EPSG:4326"), f"kriging_{clave_actual}") if (GEOPANDAS_INSTALADO and not df_grid.empty) else None
+                        puede_shp_krig = bool(GEOPANDAS_INSTALADO and np.any(~np.isnan(Z_masked)))
 
                         z_list = []
                         for row in Z_masked:
                             z_list.append([None if math.isnan(v) else round(float(v), 2) for v in row])
-                        z_data_json = json.dumps(z_list)
-                        bounds_json = json.dumps(bounds)
+                        z_data_json = dumps_seguro(z_list)
+                        bounds_json = dumps_seguro(bounds)
 
                         with ph_variograma.container():
                             fig_var = go.Figure()
                             fig_var.add_trace(go.Scatter(x=exp_lags, y=exp_semi, mode='markers', name='Exp.', marker=dict(color='#9f2241', size=6)))
                             fig_var.add_trace(go.Scatter(x=smooth_lags, y=theo_semi, mode='lines', name='Teórico', line=dict(color='#285c4d', width=2)))
                             fig_var.update_layout(
-                                xaxis_title="Lag", yaxis_title="Semivarianza",
+                                xaxis_title="Distancia UTM (m)", yaxis_title="Semivarianza",
                                 height=250, margin=dict(t=10, b=10, l=10, r=10), plot_bgcolor='rgba(0,0,0,0)',
                                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10))
                             )
                             fig_var.update_xaxes(showgrid=True, gridcolor='rgba(200,200,200,0.2)')
                             fig_var.update_yaxes(showgrid=True, gridcolor='rgba(200,200,200,0.2)')
-                            st.plotly_chart(fig_var, use_container_width=True)
+                            st.plotly_chart(fig_var, width="stretch")
 
                             tabla_props = f"""
                             <div style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:10px; margin-top:10px;">
@@ -3571,9 +2159,11 @@ with tab_mapa:
                             st.markdown(tabla_props, unsafe_allow_html=True)
 
                         with ph_validacion.container():
-                            if df_ranking_loocv is not None and not df_ranking_loocv.empty:
+                            if len(df_ultimo) < 4:
+                                st.info("ℹ️ Se requieren al menos 4 pozos para calcular la validación cruzada geoestadística.")
+                            elif df_ranking_loocv is not None and not df_ranking_loocv.empty:
                                 st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:2px; font-size:12.5px;'>🎯 VALIDACIÓN CRUZADA LOOCV</p>", unsafe_allow_html=True)
-                                st.markdown("<p style='font-size:10.5px; color:#64748B; margin-bottom:8px;'>Evaluación Leave-One-Out (LOOCV) iterativa sobre los 8 modelos de semivariograma para identificar el menor error de interpolación.</p>", unsafe_allow_html=True)
+                                st.markdown("<p style='font-size:10.5px; color:#64748B; margin-bottom:8px;'>Evaluación Leave-One-Out (LOOCV) iterativa sobre los modelos válidos de semivariograma en UTM.</p>", unsafe_allow_html=True)
 
                                 rmse_top = df_ranking_loocv.iloc[0]['RMSE (m)']
                                 mae_top = df_ranking_loocv.iloc[0]['MAE (m)']
@@ -3587,7 +2177,7 @@ with tab_mapa:
                                 """, unsafe_allow_html=True)
 
                                 st.markdown("<b style='font-size:11px; color:#1e293b;'>Ranking General de Precisión:</b>", unsafe_allow_html=True)
-                                st.dataframe(df_ranking_loocv, use_container_width=True, hide_index=True)
+                                st.dataframe(df_ranking_loocv, width="stretch", hide_index=True)
 
                                 df_det_act = detalles_loocv.get(param, detalles_loocv.get(modelo_optimo_sugerido, None))
                                 if df_det_act is not None and not df_det_act.empty:
@@ -3621,16 +2211,22 @@ with tab_mapa:
                                     )
                                     fig_loocv.update_xaxes(showgrid=True, gridcolor='rgba(200,200,200,0.2)')
                                     fig_loocv.update_yaxes(showgrid=True, gridcolor='rgba(200,200,200,0.2)')
-                                    st.plotly_chart(fig_loocv, use_container_width=True)
+                                    st.plotly_chart(fig_loocv, width="stretch")
 
                                     with st.expander("🔬 Residuales por Pozo (Detección de Outliers)", expanded=False):
                                         fila_m = df_ranking_loocv[df_ranking_loocv['Modelo'] == param]
                                         v_rmse = fila_m['RMSE (m)'].values[0] if not fila_m.empty else rmse_top
                                         df_exp = df_det_act.copy()
                                         df_exp['Diagnóstico'] = df_exp['Abs_Residual_m'].apply(lambda e: '⚠️ Discrepancia (>2 RMSE)' if e > 2*v_rmse else 'Normal')
-                                        st.dataframe(df_exp[['Pozo', 'Observado', 'Predicho_LOOCV', 'Residual_m', 'Diagnóstico']], use_container_width=True, hide_index=True)
+                                        st.dataframe(df_exp[['Pozo', 'Observado', 'Predicho_LOOCV', 'Residual_m', 'Diagnóstico']], width="stretch", hide_index=True)
                             else:
-                                st.info("ℹ️ Se requieren al menos 4 pozos para calcular la validación cruzada geoestadística.")
+                                st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:2px; font-size:12.5px;'>🎯 VALIDACIÓN CRUZADA LOOCV</p>", unsafe_allow_html=True)
+                                st.markdown("<p style='font-size:10.5px; color:#64748B; margin-bottom:8px;'>Ejecuta la validación Leave-One-Out bajo demanda para comparar los 7 modelos de semivariograma en UTM sin ralentizar la apertura del mapa.</p>", unsafe_allow_html=True)
+                                if st.button("🚀 Ejecutar Validación Cruzada LOOCV", type="primary", width="stretch", key=f"btn_run_loocv_{clave_loocv_ctx}"):
+                                    with st.spinner("Calculando validación cruzada Leave-One-Out en UTM..."):
+                                        res_l = evaluar_validacion_cruzada_loocv(df_ultimo, var_real)
+                                    _guardar_loocv_lru(clave_loocv_ctx, res_l)
+                                    st.rerun()
                         
                         # 1. Preparar GeoJSON de Pozos Oficiales
                         features_pozos = []
@@ -3638,8 +2234,8 @@ with tab_mapa:
                         tendencias_tab1 = []
                         for _, row in df_ultimo.iterrows():
                             df_hist = df_ac[df_ac['Pozo'].astype(str) == str(row['Pozo'])]
-                            if len(df_hist) >= 2:
-                                z_trend = np.polyfit(df_hist['Año'], df_hist['Profundidad_NE'], 1)[0]
+                            z_trend = _calcular_pendiente_anual_piezo(df_hist, 'Profundidad_NE')
+                            if z_trend is not None:
                                 color_punto = "#9f2241" if z_trend > 0.1 else ("#285c4d" if z_trend < -0.1 else "#b38e5d")
                                 tend_txt = f"Abatimiento ({z_trend:+.2f} m/año)" if z_trend > 0.1 else (f"Recuperación ({z_trend:+.2f} m/año)" if z_trend < -0.1 else f"Estable ({z_trend:+.2f} m/año)")
                             else:
@@ -3666,7 +2262,7 @@ with tab_mapa:
                             })
                         df_ultimo['Color'] = colores_tab1
                         df_ultimo['Tendencia'] = tendencias_tab1
-                        geojson_pozos_str = json.dumps({"type": "FeatureCollection", "features": features_pozos})
+                        geojson_pozos_str = dumps_seguro({"type": "FeatureCollection", "features": features_pozos})
 
                         # 2. Preparar GeoJSON de Puntos Adicionales (Manual/CSV)
                         features_add = []
@@ -3684,16 +2280,18 @@ with tab_mapa:
                                     "atributos": pt.get('atributos', {})
                                 }
                             })
-                        geojson_add_str = json.dumps({"type": "FeatureCollection", "features": features_add})
+                        geojson_add_str = dumps_seguro({"type": "FeatureCollection", "features": features_add})
 
                         # 3. Preparar GeoJSON de Geología
                         geojson_geo_str = "{}"
                         col_sel_geo = "LITOLOGIA"
                         dic_leyenda_rocas = {}
                         if geom_activa is not None:
-                            gdf_geo, col_sel_geo, dic_leyenda_rocas = preparar_geologia_vectorial(clave_actual, geom_activa)
+                            gdf_geo, col_sel_geo, dic_leyenda_rocas = preparar_geologia_vectorial(
+                                clave_actual, geom_activa, geom_hash=_hash_geom_piezo(geom_activa)
+                            )
                             if gdf_geo is not None and not gdf_geo.empty:
-                                geojson_geo_str = gdf_geo.to_json()
+                                geojson_geo_str = json_seguro(gdf_geo.to_json())
 
                         # 4. Coordenadas de la imagen para MapLibre
                         min_y, min_x = bounds[0]
@@ -3710,7 +2308,7 @@ with tab_mapa:
                             centro_lon = float((min_x + max_x) / 2.0)
                             centro_lat = float((min_y + max_y) / 2.0)
 
-                        img_coords_json = json.dumps([
+                        img_coords_json = dumps_seguro([
                             [min_x, max_y], [max_x, max_y], [max_x, min_y], [min_x, min_y]
                         ])
 
@@ -3720,8 +2318,8 @@ with tab_mapa:
                         vmid = (vmin + vmax) / 2.0
                         var_titulo_limpio = "Carga Hidráulica (msnm)" if "Carga" in var_interp else "Profundidad del Nivel (m)"
                         
-                        poly_bounds_str = json.dumps(list(geom_activa.bounds)) if geom_activa is not None else "null"
-                        poly_tab1_geojson_str = json.dumps(mapping(geom_activa)) if (geom_activa is not None and GEOPANDAS_INSTALADO) else "null"
+                        poly_bounds_str = dumps_seguro(list(geom_activa.bounds)) if geom_activa is not None else "null"
+                        poly_tab1_geojson_str = dumps_seguro(mapping(geom_activa)) if (geom_activa is not None and GEOPANDAS_INSTALADO) else "null"
                         
                         img_krig_b64 = base64.b64encode(img_kriging).decode('utf-8')
                         img_iso_b64 = base64.b64encode(img_isolineas).decode('utf-8')
@@ -3753,7 +2351,7 @@ with tab_mapa:
                         leyenda_html += f'<i class="circle" style="background:#2980b9;"></i> <span {span_edit}>Puntos CSV</span><br></div>'
 
                         if tiene_repda_tab1:
-                            leyenda_html += f'<div id="leg-repda" style="display: none; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">'
+                            leyenda_html += '<div id="leg-repda" style="display: none; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">'
                             leyenda_html += f'<b style="color:#691C32; font-size:11px;"><span {span_edit}>Concesiones REPDA ({n_repda_tab1})</span></b><br>'
                             leyenda_html += f'<div style="font-size:9.5px; color:#64748B; margin-bottom:2px;"><span {span_edit}>Radio proporcional a √Volumen</span></div>'
                             leyenda_html += f'<i class="circle" style="background:#16a34a;"></i> <span {span_edit}>Agrícola</span><br>'
@@ -3778,10 +2376,11 @@ with tab_mapa:
                         """
                             
                         if dic_leyenda_rocas:
+                            col_sel_geo_safe = html.escape(str(col_sel_geo))
                             leyenda_html += f'<div id="leg-geo" style="display: {"block" if False else "none"}; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">'
-                            leyenda_html += f'<b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo})</span></b><div style="max-height: 150px; overflow-y: auto; margin-top:4px;">'
+                            leyenda_html += f'<b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo_safe})</span></b><div style="max-height: 150px; overflow-y: auto; margin-top:4px;">'
                             for roca, color in dic_leyenda_rocas.items():
-                                leyenda_html += f'<i class="square" style="background:{color};"></i> <span {span_edit} style="font-size:9.5px;">{roca}</span><br>'
+                                leyenda_html += f'<i class="square" style="background:{html.escape(str(color))};"></i> <span {span_edit} style="font-size:9.5px;">{html.escape(str(roca))}</span><br>'
                             leyenda_html += '</div></div>'
 
                         url_pmtiles_srv_tab1 = obtener_url_pmtiles()
@@ -3794,30 +2393,12 @@ with tab_mapa:
                             <meta charset="utf-8" />
                             <title>Red Piezométrica MapLibre</title>
                             <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
-                            <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-                            <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-                            <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
-                            
-                            <!-- Librerías Vectoriales para Dibujo y Cálculo Geodésico -->
-                            <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.css" type="text/css" />
-                            <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.js"></script>
-                            <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+                            {MAPLIBRE_HEAD_ASSETS}
 
                             <style>
                                 body {{ margin: 0; padding: 0; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }}
                                 #map {{ position: absolute; top: 0; bottom: 0; width: 100%; height: 100%; background: #ffffff; border-radius: 8px; }}
-                                
-                                .txt-leyenda-editable {{ 
-                                    cursor: text; padding: 1px 4px; border-radius: 3px; outline: none; 
-                                    border-bottom: 1px dashed transparent; transition: background-color 0.2s; 
-                                }}
-                                .txt-leyenda-editable:hover {{ 
-                                    background-color: rgba(0,0,0,0.05); border-bottom: 1px dashed #888; 
-                                }}
-                                .txt-leyenda-editable:focus {{ 
-                                    background-color: #ffffff; border-bottom: 1.5px solid #2980b9; 
-                                    box-shadow: 0 1px 3px rgba(0,0,0,0.15); 
-                                }}
+                                {MAPLIBRE_BASE_CSS}
 
                                 .gis-badge-popup .maplibregl-popup-content {{
                                     background: rgba(255, 255, 255, 0.95) !important;
@@ -4240,6 +2821,8 @@ with tab_mapa:
                             </div>
 
                             <script>
+                                {MAPLIBRE_JS_ESCAPE}
+                                {MAPLIBRE_PMTILES_RESOLVER_JS}
                                 function cambiarOpacidadKriging(valor) {{
                                     if (map.getLayer('kriging-layer')) {{
                                         map.setPaintProperty('kriging-layer', 'raster-opacity', parseFloat(valor));
@@ -4254,9 +2837,6 @@ with tab_mapa:
                                     }}
                                 }}
 
-                                const iconExpandSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
-                                const iconCompressSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
-
                                 let protocol = new pmtiles.Protocol();
                                 maplibregl.addProtocol("pmtiles", protocol.tile);
 
@@ -4264,76 +2844,16 @@ with tab_mapa:
                                     container: 'map',
                                     style: {{
                                         'version': 8,
-                                        'sources': {{
-                                            'base-light': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                                            'base-sat': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, Maxar' }},
-                                            'base-topo': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                                            'base-osm': {{ 'type': 'raster', 'tiles': ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], 'tileSize': 256, 'attribution': '© OpenStreetMap' }},
-                                            'base-street': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                                            'base-terrain': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                                            'base-ocean': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, GEBCO' }},
-                                            'base-dark': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                                            'base-google': {{ 'type': 'raster', 'tiles': ['https://mt1.google.com/vt/lyrs=s&x={{x}}&y={{y}}&z={{z}}'], 'tileSize': 256, 'attribution': 'Google Satellite' }}
-                                        }},
-                                        'layers': [
-                                            {{ 'id': 'base-light-layer', 'type': 'raster', 'source': 'base-light', 'layout': {{'visibility': 'visible'}} }},
-                                            {{ 'id': 'base-sat-layer', 'type': 'raster', 'source': 'base-sat', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-topo-layer', 'type': 'raster', 'source': 'base-topo', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-osm-layer', 'type': 'raster', 'source': 'base-osm', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-street-layer', 'type': 'raster', 'source': 'base-street', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-terrain-layer', 'type': 'raster', 'source': 'base-terrain', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-ocean-layer', 'type': 'raster', 'source': 'base-ocean', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-dark-layer', 'type': 'raster', 'source': 'base-dark', 'layout': {{'visibility': 'none'}} }},
-                                            {{ 'id': 'base-google-layer', 'type': 'raster', 'source': 'base-google', 'layout': {{'visibility': 'none'}}, 'paint': {{'raster-opacity': 0.35, 'raster-saturation': -1.0}} }}
-                                        ]
+                                        'sources': {MAPLIBRE_9_BASEMAPS_SOURCES_JS},
+                                        'layers': {MAPLIBRE_9_BASEMAPS_LAYERS_JS}
                                     }},
                                     center: [{centro_lon}, {centro_lat}],
                                     zoom: 9.5,
                                     attributionControl: false,
                                     preserveDrawingBuffer: true
                                 }});
-                                
-                                class FullscreenCustomControl {{
-                                    onAdd(mapInstance) {{
-                                        this._map = mapInstance;
-                                        this._container = document.createElement('div');
-                                        this._container.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-                                        
-                                        const btn = document.createElement('button');
-                                        btn.type = 'button';
-                                        btn.innerHTML = iconExpandSVG;
-                                        btn.title = 'Pantalla Completa';
-                                        btn.style.width = '30px';
-                                        btn.style.height = '30px';
-                                        btn.style.display = 'flex';
-                                        btn.style.alignItems = 'center';
-                                        btn.style.justifyContent = 'center';
-                                        btn.style.background = '#ffffff';
-                                        btn.style.cursor = 'pointer';
-                                        btn.style.border = 'none';
-                                        
-                                        btn.onclick = () => {{
-                                            if (!document.fullscreenElement) {{
-                                                document.documentElement.requestFullscreen().catch(err => {{}});
-                                            }} else {{
-                                                if (document.exitFullscreen) document.exitFullscreen();
-                                            }}
-                                        }};
-                                        
-                                        document.addEventListener('fullscreenchange', () => {{
-                                            btn.innerHTML = document.fullscreenElement ? iconCompressSVG : iconExpandSVG;
-                                            btn.title = document.fullscreenElement ? 'Salir de Pantalla Completa' : 'Pantalla Completa';
-                                            setTimeout(() => {{ mapInstance.resize(); }}, 200);
-                                        }});
-                                        
-                                        this._container.appendChild(btn);
-                                        return this._container;
-                                    }}
-                                    onRemove() {{
-                                        this._container.parentNode.removeChild(this._container);
-                                        this._map = undefined;
-                                    }}
-                                }}
+
+                                {MAPLIBRE_FULLSCREEN_CTRL_JS}
                                 map.addControl(new FullscreenCustomControl(), 'top-right');
                                 map.addControl(new maplibregl.NavigationControl(), 'top-right');
                                 map.addControl(new maplibregl.AttributionControl({{ compact: false }}), 'bottom-right');
@@ -4575,7 +3095,7 @@ with tab_mapa:
                                 if (selBasemap) {{
                                     selBasemap.addEventListener('change', (e) => {{
                                         const selected = e.target.value;
-                                        const basemaps = ['base-light-layer', 'base-sat-layer', 'base-topo-layer', 'base-osm-layer', 'base-street-layer', 'base-terrain-layer', 'base-ocean-layer', 'base-dark-layer', 'base-google-layer'];
+                                        const basemaps = {MAPLIBRE_9_BASEMAPS_IDS_JS};
                                         
                                         basemaps.forEach(id => {{
                                             if (map.getLayer(id)) {{
@@ -4716,14 +3236,14 @@ with tab_mapa:
                                                 <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; min-width:210px; line-height:1.45;">
                                                     <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #691C32; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                                         <span>🏢 Concesión REPDA</span>
-                                                        <span style="font-size:9.5px; background:${{p.color}}; color:#fff; padding:1px 5px; border-radius:3px; font-weight:600;">${{p.uso}}</span>
+                                                        <span style="font-size:9.5px; background:${{escH(p.color || '#3b82f6')}}; color:#fff; padding:1px 5px; border-radius:3px; font-weight:600;">${{escH(p.uso)}}</span>
                                                     </div>
-                                                    <div><b>Titular:</b> ${{p.titular}}</div>
-                                                    <div><b>Folio Oficial:</b> <span style="font-family:monospace; color:#334155;">${{p.folio}}</span></div>
-                                                    ${{p.expediente ? `<div><b>Expediente:</b> <span style="font-family:monospace; color:#475569;">${{p.expediente}}</span></div>` : ''}}
-                                                    ${{p.fecha ? `<div><b>Fecha Registro:</b> ${{p.fecha}}</div>` : ''}}
+                                                    <div><b>Titular:</b> ${{escH(p.titular)}}</div>
+                                                    <div><b>Folio Oficial:</b> <span style="font-family:monospace; color:#334155;">${{escH(p.folio)}}</span></div>
+                                                    ${{p.expediente ? `<div><b>Expediente:</b> <span style="font-family:monospace; color:#475569;">${{escH(p.expediente)}}</span></div>` : ''}}
+                                                    ${{p.fecha ? `<div><b>Fecha Registro:</b> ${{escH(p.fecha)}}</div>` : ''}}
                                                     <div><b>Volumen:</b> <b style="color:#1e293b;">${{volFmt}} m³/año</b> (${{volHm3}} hm³/año)</div>
-                                                    ${{p.profundidad_m > 0 ? `<div><b>Profundidad Obra:</b> ${{p.profundidad_m}} m</div>` : ''}}
+                                                    ${{Number(p.profundidad_m) > 0 ? `<div><b>Profundidad Obra:</b> ${{Number(p.profundidad_m)}} m</div>` : ''}}
                                                     <div style="font-size:9.5px; color:#64748b; margin-top:4px; text-align:right;">
                                                         Coordenadas: ${{Number(p.lat).toFixed(5)}}° N, ${{Number(p.lon).toFixed(5)}}° W
                                                     </div>
@@ -4734,14 +3254,7 @@ with tab_mapa:
                                     }}
 
                                     // REPDA Nacional Completo MVT (PMTiles 461,914 concesiones)
-                                    let pmtilesUrlTab1 = '{url_pmtiles_srv_tab1}';
-                                    if (!pmtilesUrlTab1.startsWith('http://') && !pmtilesUrlTab1.startsWith('https://')) {{
-                                        let baseOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '';
-                                        if (!baseOrigin && document.referrer) {{
-                                            try {{ baseOrigin = new URL(document.referrer).origin; }} catch (err) {{}}
-                                        }}
-                                        pmtilesUrlTab1 = (baseOrigin || '') + pmtilesUrlTab1;
-                                    }}
+                                    let pmtilesUrlTab1 = resolvePmtilesUrl({dumps_seguro(url_pmtiles_srv_tab1)});
                                     map.addSource('repda-nacional-src', {{
                                         type: 'vector',
                                         url: 'pmtiles://' + pmtilesUrlTab1,
@@ -4801,11 +3314,11 @@ with tab_mapa:
                                             <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; min-width:220px; line-height:1.45;">
                                                 <div style="font-weight:700; color:#166534; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #166534; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                                     <span>🇲🇽 Concesión REPDA Nacional</span>
-                                                    <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{p.f || '--'}}</span>
+                                                    <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{escH(p.f || '--')}}</span>
                                                 </div>
-                                                <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{p.t || '--'}}</span></div>
-                                                ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{p.e}}</div>` : ''}}
-                                                <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{p.u || '--'}}</span></div>
+                                                <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{escH(p.t || '--')}}</span></div>
+                                                ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{escH(p.e)}}</div>` : ''}}
+                                                <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{escH(p.u || '--')}}</span></div>
                                                 <div style="margin-bottom:2px;"><b>Volumen Anual:</b> <b>${{volM3}}</b> m³/año (${{volHm3}} hm³/año)</div>
                                                 <div style="font-size:9.5px; color:#64748b; margin-top:4px;">Coordenadas: ${{latFmt}}° N, ${{lonFmt}}° W</div>
                                             </div>
@@ -5150,7 +3663,7 @@ with tab_mapa:
                                     const tDarcyVal = {t_darcy};
                                     let qDarcyHtml = '';
                                     if (tDarcyVal > 0) {{
-                                        const qUnit = (tDarcyVal * Math.abs(p.gradienteM_M)).toFixed(3);
+                                        const qUnit = (tDarcyVal * (Math.abs(p.gradienteM_Km || 0) / 1000.0)).toFixed(3);
                                         qDarcyHtml = `<div class="perfil-stat-row" style="color:#0284c7;"><span>Caudal Darcy (q):</span> <b>${{qUnit}} m³/día/m</b></div>`;
                                     }}
                                     statsBox.innerHTML = `
@@ -5261,8 +3774,10 @@ with tab_mapa:
                                     }}
 
                                     if (props.esCirculo || props.radioM) {{
-                                        const radioM = props.radioM || 500;
-                                        const areaHa = props.areaHa || (turf.area(feat) / 10000).toFixed(2);
+                                        const radioMRaw = Number(props.radioM);
+                                        const radioM = (Number.isFinite(radioMRaw) && radioMRaw > 0) ? radioMRaw : 500;
+                                        const areaHaRaw = Number(props.areaHa);
+                                        const areaHa = Number.isFinite(areaHaRaw) ? areaHaRaw.toFixed(2) : (turf.area(feat) / 10000).toFixed(2);
                                         const radioTxt = radioM >= 1000 ? `${{(radioM / 1000).toFixed(2)}} km` : `${{radioM}} m`;
                                         return {{
                                             coords: turf.centroid(feat).geometry.coordinates,
@@ -5442,11 +3957,11 @@ with tab_mapa:
                                     const p = e.features[0].properties;
                                     popupActivo = new maplibregl.Popup().setLngLat(e.lngLat)
                                         .setHTML(`<div style="font-family:'Segoe UI',sans-serif; font-size:12px; min-width:160px;">
-                                                    <h4 style="margin:0 0 5px 0; color:#691C32; border-bottom:1px solid #ddd; padding-bottom:3px;">📍 Pozo: ${{p.Pozo}}</h4>
-                                                    <b>${{p.Variable}}:</b> ${{p.Valor}}<br>
-                                                    <b>Año Objetivo:</b> ${{p.Año}}<br>
-                                                    <b>Origen:</b> ${{p.Tipo || 'Medición Real'}}<br>
-                                                    <b>Año Medido:</b> ${{p.Año_Medido || p.Año}}
+                                                    <h4 style="margin:0 0 5px 0; color:#691C32; border-bottom:1px solid #ddd; padding-bottom:3px;">📍 Pozo: ${{escH(p.Pozo)}}</h4>
+                                                    <b>${{escH(p.Variable)}}:</b> ${{escH(p.Valor)}}<br>
+                                                    <b>Año Objetivo:</b> ${{escH(p.Año)}}<br>
+                                                    <b>Origen:</b> ${{escH(p.Tipo || 'Medición Real')}}<br>
+                                                    <b>Año Medido:</b> ${{escH(p.Año_Medido || p.Año)}}
                                                   </div>`)
                                         .addTo(map);
                                 }});
@@ -5458,12 +3973,12 @@ with tab_mapa:
                                     if (isDrawingMode()) return;
                                     if (popupActivo) popupActivo.remove();
                                     const p = e.features[0].properties;
-                                    let html = `<div style="font-family:'Segoe UI',sans-serif; font-size:12px; min-width:150px;"><h4 style="margin:0 0 5px 0; color:#691C32; border-bottom:1px solid #ddd; padding-bottom:3px;">${{p.nombre}}</h4><b>Tipo:</b> ${{p.tipo}}<br>`;
+                                    let html = `<div style="font-family:'Segoe UI',sans-serif; font-size:12px; min-width:150px;"><h4 style="margin:0 0 5px 0; color:#691C32; border-bottom:1px solid #ddd; padding-bottom:3px;">${{escH(p.nombre)}}</h4><b>Tipo:</b> ${{escH(p.tipo)}}<br>`;
                                     let attrs = p.atributos;
                                     if (typeof attrs === 'string') {{
                                         try {{ attrs = JSON.parse(attrs); }} catch(err) {{ attrs = {{}}; }}
                                     }}
-                                    for (const [k, v] of Object.entries(attrs || {{}})) {{ html += `<b>${{k}}:</b> ${{v}}<br>`; }}
+                                    for (const [k, v] of Object.entries(attrs || {{}})) {{ html += `<b>${{escH(k)}}:</b> ${{escH(v)}}<br>`; }}
                                     html += `</div>`;
                                     popupActivo = new maplibregl.Popup().setLngLat(e.lngLat).setHTML(html).addTo(map);
                                 }}
@@ -5495,14 +4010,14 @@ with tab_mapa:
                                         <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:200px;">
                                             <div style="display:flex; align-items:center; justify-content:space-between; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
                                                 <div style="display:flex; align-items:center; gap:6px;">
-                                                    <span style="width:13px; height:13px; background:${{colorHex}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
-                                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{formacion}}</h4>
+                                                    <span style="width:13px; height:13px; background:${{escH(colorHex)}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
+                                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escH(formacion)}}</h4>
                                                 </div>
-                                                <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{claveSgm}}</span>
+                                                <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{escH(claveSgm)}}</span>
                                             </div>
-                                            <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{litologia}}</span><br>
-                                            <b>Tipo de Roca:</b> ${{roca}}<br>
-                                            <b>Edad Geológica:</b> ${{edadGeo}}<br>
+                                            <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{escH(litologia)}}</span><br>
+                                            <b>Tipo de Roca:</b> ${{escH(roca)}}<br>
+                                            <b>Edad Geológica:</b> ${{escH(edadGeo)}}<br>
                                             <span style="color:#64748B; font-size:10px;">Coords: ${{e.lngLat.lat.toFixed(4)}}°, ${{e.lngLat.lng.toFixed(4)}}°</span>
                                         </div>
                                     `;
@@ -5593,84 +4108,140 @@ with tab_mapa:
                         </body>
                         </html>
                         """
-                        components.html(html_maplibre, height=720)
+                        renderizar_html_iframe(html_maplibre, height=720)
 
                         st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
                         with st.container(border=True):
-                            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y MODELACIÓN (CERO-RERUN)</p>", unsafe_allow_html=True)
+                            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y MODELACIÓN (BAJO DEMANDA)</p>", unsafe_allow_html=True)
                             c_d1, c_d2, c_d3, c_d4, c_d5 = st.columns(5)
 
-                            btn_tif = generar_enlace_descarga(
-                                geotiff_bytes, f"kriging_{clave_actual}_{var_real}_{anio_sel}.tif", 
-                                "image/tiff", "🗺️ GeoTIFF Ráster (.tif)"
-                            )
-                            c_d1.markdown(btn_tif, unsafe_allow_html=True)
+                            def _lazy_geotiff_tab1(_zm=Z_masked, _bnd=bounds):
+                                return generar_geotiff_bytes(_zm, _bnd)
 
-                            if shp_krig_zip:
-                                btn_shp_malla = generar_enlace_descarga(
-                                    shp_krig_zip, f"kriging_malla_{clave_actual}_{anio_sel}.zip", 
-                                    "application/zip", "📦 Shapefile Malla (.zip)"
+                            def _lazy_malla_shp_tab1(_X=X, _Y=Y, _zm=Z_masked, _clv=clave_actual):
+                                _mv = ~np.isnan(_zm)
+                                _lo = np.round(_X[_mv], 6)
+                                _la = np.round(_Y[_mv], 6)
+                                _va = np.round(_zm[_mv], 3)
+                                _dfg = pd.DataFrame({"LONGITUD": _lo, "LATITUD": _la, "VALOR": _va})
+                                return empaquetar_shapefile_zip(
+                                    gpd.GeoDataFrame(_dfg, geometry=[Point(xy) for xy in zip(_lo, _la)], crs="EPSG:4326"),
+                                    f"kriging_{_clv}",
                                 )
-                                c_d2.markdown(btn_shp_malla, unsafe_allow_html=True)
+
+                            def _lazy_malla_geojson_tab1(_X=X, _Y=Y, _zm=Z_masked, _var=var_real):
+                                _mv = ~np.isnan(_zm)
+                                _lo = np.round(_X[_mv], 6)
+                                _la = np.round(_Y[_mv], 6)
+                                _va = np.round(_zm[_mv], 3)
+                                _feats = [
+                                    {"type": "Feature", "geometry": {"type": "Point", "coordinates": [float(lo), float(la)]}, "properties": {"VALOR": float(vl), "VARIABLE": _var}}
+                                    for lo, la, vl in zip(_lo, _la, _va)
+                                ]
+                                return json.dumps({"type": "FeatureCollection", "features": _feats}).encode('utf-8')
+
+                            c_d1.download_button(
+                                label="🗺️ GeoTIFF Ráster (.tif)",
+                                data=_lazy_geotiff_tab1,
+                                file_name=f"kriging_{clave_actual}_{var_real}_{anio_sel}.tif",
+                                mime="image/tiff",
+                                width="stretch",
+                                on_click="ignore",
+                                key=f"dl_tab1_tif_{clave_actual}_{anio_sel}",
+                            )
+
+                            if puede_shp_krig:
+                                c_d2.download_button(
+                                    label="📦 Shapefile Malla (.zip)",
+                                    data=_lazy_malla_shp_tab1,
+                                    file_name=f"kriging_malla_{clave_actual}_{anio_sel}.zip",
+                                    mime="application/zip",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_shp_malla_{clave_actual}_{anio_sel}",
+                                )
                             else:
-                                btn_json_malla = generar_enlace_descarga(
-                                    geojson_krig, f"kriging_malla_{clave_actual}_{anio_sel}.geojson",
-                                    "application/geo+json", "📄 GeoJSON Malla"
+                                c_d2.download_button(
+                                    label="📄 GeoJSON Malla",
+                                    data=_lazy_malla_geojson_tab1,
+                                    file_name=f"kriging_malla_{clave_actual}_{anio_sel}.geojson",
+                                    mime="application/geo+json",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_json_malla_{clave_actual}_{anio_sel}",
                                 )
-                                c_d2.markdown(btn_json_malla, unsafe_allow_html=True)
 
                             if shp_iso_zip:
-                                btn_shp_iso = generar_enlace_descarga(
-                                    shp_iso_zip, f"isopiezas_{clave_actual}_{anio_sel}.zip", 
-                                    "application/zip", "📏 Shapefile Isopiezas (.zip)"
+                                c_d3.download_button(
+                                    label="📏 Shapefile Isopiezas (.zip)",
+                                    data=shp_iso_zip,
+                                    file_name=f"isopiezas_{clave_actual}_{anio_sel}.zip",
+                                    mime="application/zip",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_shp_iso_{clave_actual}_{anio_sel}",
                                 )
-                                c_d3.markdown(btn_shp_iso, unsafe_allow_html=True)
                             else:
-                                btn_json_iso = generar_enlace_descarga(
-                                    geojson_iso, f"isopiezas_{clave_actual}_{anio_sel}.geojson", 
-                                    "application/geo+json", "📄 GeoJSON Isopiezas"
+                                c_d3.download_button(
+                                    label="📄 GeoJSON Isopiezas",
+                                    data=geojson_iso,
+                                    file_name=f"isopiezas_{clave_actual}_{anio_sel}.geojson",
+                                    mime="application/geo+json",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_json_iso_{clave_actual}_{anio_sel}",
                                 )
-                                c_d3.markdown(btn_json_iso, unsafe_allow_html=True)
 
                             if shp_flujo_zip:
-                                btn_shp_flujo = generar_enlace_descarga(
-                                    shp_flujo_zip, f"vectores_flujo_{clave_actual}_{anio_sel}.zip", 
-                                    "application/zip", "🧭 Shapefile Vectores (.zip)"
+                                c_d4.download_button(
+                                    label="🧭 Shapefile Vectores (.zip)",
+                                    data=shp_flujo_zip,
+                                    file_name=f"vectores_flujo_{clave_actual}_{anio_sel}.zip",
+                                    mime="application/zip",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_shp_flujo_{clave_actual}_{anio_sel}",
                                 )
-                                c_d4.markdown(btn_shp_flujo, unsafe_allow_html=True)
                             else:
-                                btn_json_flujo = generar_enlace_descarga(
-                                    geojson_flujo, f"vectores_flujo_{clave_actual}_{anio_sel}.geojson", 
-                                    "application/geo+json", "📄 GeoJSON Vectores"
+                                c_d4.download_button(
+                                    label="📄 GeoJSON Vectores",
+                                    data=geojson_flujo,
+                                    file_name=f"vectores_flujo_{clave_actual}_{anio_sel}.geojson",
+                                    mime="application/geo+json",
+                                    width="stretch",
+                                    on_click="ignore",
+                                    key=f"dl_tab1_json_flujo_{clave_actual}_{anio_sel}",
                                 )
-                                c_d4.markdown(btn_json_flujo, unsafe_allow_html=True)
 
-                            kmz_flujo_bytes = generar_kmz_dinamica_flujo(
-                                clave_actual, nombre_actual, anio_sel, var_real,
-                                bounds, img_kriging, geojson_iso, geojson_flujo,
-                                df_ultimo, delim_geom=geom_activa, props_kriging=props_kriging,
-                                marcadores_adicionales=st.session_state.get("marcadores_piezo", []),
-                                geojson_geo=geojson_geo_str,
-                                geojson_repda=geojson_repda_tab1_str if tiene_repda_tab1 else None
+                            c_d5.download_button(
+                                label="🌐 Paquete KMZ (Google Earth)",
+                                data=lambda _clv=clave_actual, _nom=nombre_actual, _an=anio_sel, _vr=var_real, _b=bounds, _ik=img_kriging, _gi=geojson_iso, _gf=geojson_flujo, _dfu=df_ultimo, _ga=geom_activa, _pk=props_kriging, _mp=list(st.session_state.get("marcadores_piezo", [])), _gg=geojson_geo_str, _gr=(geojson_repda_tab1_str if tiene_repda_tab1 else None): generar_kmz_dinamica_flujo(
+                                    _clv, _nom, _an, _vr,
+                                    _b, _ik, _gi, _gf,
+                                    _dfu, delim_geom=_ga, props_kriging=_pk,
+                                    marcadores_adicionales=_mp,
+                                    geojson_geo=_gg,
+                                    geojson_repda=_gr
+                                ),
+                                file_name=f"dinamica_flujo_{clave_actual}_{anio_sel}.kmz",
+                                mime="application/vnd.google-earth.kmz",
+                                width="stretch",
+                                on_click="ignore",
+                                key=f"dl_tab1_kmz_{clave_actual}_{anio_sel}",
                             )
-                            btn_kmz_flujo = generar_enlace_descarga(
-                                kmz_flujo_bytes, f"dinamica_flujo_{clave_actual}_{anio_sel}.kmz",
-                                "application/vnd.google-earth.kmz", "🌐 Paquete KMZ (Google Earth)"
-                            )
-                            c_d5.markdown(btn_kmz_flujo, unsafe_allow_html=True)
                         
                         if dic_leyenda_rocas:
                             st.markdown(f"""
                                 <div style='background-color:#F8FAFC; border-left:4px solid #691C32; padding:10px 14px; border-radius:4px; margin-top:10px; margin-bottom:8px;'>
                                     <span style='font-size:12.5px; font-weight:bold; color:#691C32;'>SIMBOLOGÍA LITOLÓGICA OFICIAL (SGM - INEGI)</span>
-                                    <span style='font-size:11px; color:#64748B; margin-left:14px;'><b>Origen de Reglas:</b> {ORIGEN_SGM_GLOBAL} | <b>Campo:</b> <code>{col_sel_geo}</code></span>
+                                    <span style='font-size:11px; color:#64748B; margin-left:14px;'><b>Origen de Reglas:</b> {html.escape(str(ORIGEN_SGM_GLOBAL))} | <b>Campo:</b> <code>{html.escape(str(col_sel_geo))}</code></span>
                                 </div>
                             """, unsafe_allow_html=True)
 
                             items_html = [
                                 f"<div style='display:inline-flex; align-items:center; margin-right:18px; margin-bottom:6px;'>"
-                                f"<span style='width:16px; height:16px; background-color:{color}; border-radius:3px; display:inline-block; margin-right:7px; border:1px solid rgba(0,0,0,0.3);'></span>"
-                                f"<span style='font-size:11.5px; font-weight:700; color:#1E293B;'>{roca}</span>"
+                                f"<span style='width:16px; height:16px; background-color:{html.escape(str(color))}; border-radius:3px; display:inline-block; margin-right:7px; border:1px solid rgba(0,0,0,0.3);'></span>"
+                                f"<span style='font-size:11.5px; font-weight:700; color:#1E293B;'>{html.escape(str(roca))}</span>"
                                 f"</div>"
                                 for roca, color in dic_leyenda_rocas.items()
                             ]
@@ -5679,7 +4250,7 @@ with tab_mapa:
                         try:
                             if gdf_geo is not None and not gdf_geo.empty:
                                 with st.expander("🔬 Inspeccionar Tabla de Atributos Vectoriales de la Capa SGM", expanded=False):
-                                    st.dataframe(gdf_geo.drop(columns=["geometry"], errors="ignore").head(20), use_container_width=True)
+                                    st.dataframe(gdf_geo.drop(columns=["geometry"], errors="ignore").head(20), width="stretch")
                         except NameError:
                             pass
 
@@ -5704,7 +4275,7 @@ with tab_evolucion:
         """, unsafe_allow_html=True)
         
         if df_ac.empty:
-            st.markdown(f"""
+            st.markdown("""
                 <div style="background-color: #f8fafc; border-left: 4px solid #691C32; padding: 16px 20px; border-radius: 6px; margin: 15px 0;">
                     <h4 style="color: #691C32; margin: 0 0 6px 0;">📊 Sin registros históricos para evolución temporal (Δh)</h4>
                     <p style="margin: 0; color: #475569; font-size: 13.5px; line-height: 1.5;">
@@ -5770,10 +4341,28 @@ with tab_evolucion:
             st.warning(f"⚠️ Se requieren al menos 4 pozos válidos por año para interpolar. Pozos t₁ ({anio_t1}): {len(df_sync_t1)} | Pozos t₂ ({anio_t2}): {len(df_sync_t2)}.")
             return
 
+        aviso_extrapolacion_dv = None
         if modo_delimitacion_evo == "Polígono Oficial del Acuífero" and geom_oficial is not None:
             delim_geom = geom_oficial
             bounds_lim = geom_oficial.bounds
             label_delimitacion = "Polígono Oficial del Acuífero"
+            try:
+                x_all = np.concatenate([df_sync_t1['Longitud'].to_numpy(dtype=float), df_sync_t2['Longitud'].to_numpy(dtype=float)])
+                y_all = np.concatenate([df_sync_t1['Latitud'].to_numpy(dtype=float), df_sync_t2['Latitud'].to_numpy(dtype=float)])
+                pts_all = np.unique(np.column_stack((x_all, y_all)), axis=0)
+                if len(pts_all) >= 3:
+                    hull_chk = ConvexHull(pts_all)
+                    hull_poly = Polygon(pts_all[hull_chk.vertices])
+                    area_of = float(geom_oficial.area)
+                    if area_of > 0:
+                        cob_pct = (float(geom_oficial.intersection(hull_poly).area) / area_of) * 100.0
+                        if cob_pct < 25.0:
+                            aviso_extrapolacion_dv = (
+                                f"⚠️ Cobertura espacial reducida: la envolvente convexa de los pozos cubre {cob_pct:.1f}% "
+                                "del polígono oficial (< 25%). El cálculo de ΔV implica extrapolación significativa."
+                            )
+            except Exception:
+                pass
         else:
             x_pozos = np.concatenate([df_sync_t1['Longitud'].values, df_sync_t2['Longitud'].values])
             y_pozos = np.concatenate([df_sync_t1['Latitud'].values, df_sync_t2['Latitud'].values])
@@ -5785,12 +4374,17 @@ with tab_evolucion:
                 bounds_lim = delim_geom.bounds
             except Exception:
                 delim_geom = None
-                bounds_lim = None
+                bounds_lim = (
+                    float(np.min(x_pozos)) - 0.01,
+                    float(np.min(y_pozos)) - 0.01,
+                    float(np.max(x_pozos)) + 0.01,
+                    float(np.max(y_pozos)) + 0.01,
+                )
             label_delimitacion = "Envolvente Convexa de Pozos"
 
         with st.spinner("Modelando superficies piezométricas t₁ y t₂ mediante Kriging Ordinario..."):
-            res_k1 = resolver_malla_kriging(df_sync_t1, 'Carga_Hidraulica', modelo_krig_evo, bounds_limite=bounds_lim, resolucion=120)
-            res_k2 = resolver_malla_kriging(df_sync_t2, 'Carga_Hidraulica', modelo_krig_evo, bounds_limite=bounds_lim, resolucion=120)
+            res_k1 = resolver_malla_kriging_cache(df_sync_t1, 'Carga_Hidraulica', modelo_krig_evo, bounds_limite=bounds_lim, resolucion=120)
+            res_k2 = resolver_malla_kriging_cache(df_sync_t2, 'Carga_Hidraulica', modelo_krig_evo, bounds_limite=bounds_lim, resolucion=120)
 
             if res_k1[0] is None:
                 st.error(f"Error resolviendo Kriging para {anio_t1}: {res_k1[1]}")
@@ -5803,19 +4397,10 @@ with tab_evolucion:
             Z2 = res_k2[2]
             delta_Z = Z2 - Z1
 
-        pts_grid = np.column_stack((X.ravel(), Y.ravel()))
         inside_mask = None
         if delim_geom is not None:
             try:
-                if delim_geom.geom_type == 'Polygon':
-                    path_poly = MplPath(np.array(delim_geom.exterior.coords))
-                    inside_mask = path_poly.contains_points(pts_grid).reshape(X.shape)
-                elif delim_geom.geom_type == 'MultiPolygon':
-                    mask_accum = np.zeros(len(pts_grid), dtype=bool)
-                    for poly_sub in delim_geom.geoms:
-                        p_sub = MplPath(np.array(poly_sub.exterior.coords))
-                        mask_accum |= p_sub.contains_points(pts_grid)
-                    inside_mask = mask_accum.reshape(X.shape)
+                inside_mask = _mascara_puntos_en_geometria(delim_geom, X, Y)
             except Exception:
                 inside_mask = None
         if inside_mask is None:
@@ -5832,12 +4417,15 @@ with tab_evolucion:
                 else:
                     r_vals.append(round(float(val), 2))
             z_list.append(r_vals)
-        z_data_json = json.dumps(z_list)
-        bounds_json = json.dumps(bounds)
+        z_data_json = dumps_seguro(z_list)
+        bounds_json = dumps_seguro(bounds)
+
+        if aviso_extrapolacion_dv:
+            st.warning(aviso_extrapolacion_dv)
 
         lat_media = float(np.mean([bounds[0][0], bounds[1][0]]))
-        dx_m = abs(grid_x[1] - grid_x[0]) * 111320.0 * math.cos(math.radians(lat_media))
-        dy_m = abs(grid_y[1] - grid_y[0]) * 111320.0
+        dx_m = abs(grid_x[1] - grid_x[0]) * 111412.84 * math.cos(math.radians(lat_media))
+        dy_m = abs(grid_y[1] - grid_y[0]) * 111132.954
         dA_m2 = dx_m * dy_m
         dA_km2 = dA_m2 / 1e6
 
@@ -5857,7 +4445,6 @@ with tab_evolucion:
             }
 
             min_dh = float(np.min(delta_vals))
-            max_dh = float(np.max(delta_vals))
             mean_dh = float(np.mean(delta_vals))
 
             caida_max_m = abs(min_dh) if min_dh < 0 else 0.0
@@ -5865,13 +4452,10 @@ with tab_evolucion:
 
             n_total = len(delta_vals)
             n_abat = np.sum(delta_vals < -0.1)
-            n_recup = np.sum(delta_vals > 0.1)
 
             area_total_km2 = n_total * dA_km2
             area_abat_km2 = n_abat * dA_km2
-            area_recup_km2 = n_recup * dA_km2
             pct_abat = (area_abat_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
-            pct_recup = (area_recup_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
         else:
             delta_V_hm3, tasa_V_anual_hm3 = 0.0, 0.0
             caida_max_m, tasa_caida_max, mean_dh = 0.0, 0.0, 0.0
@@ -5964,7 +4548,7 @@ with tab_evolucion:
                 "properties": rec_pz
             })
         df_pz_evo = pd.DataFrame(df_pz_evo)
-        geojson_pozos_evo_str = json.dumps({"type": "FeatureCollection", "features": features_pozos_evo})
+        geojson_pozos_evo_str = dumps_seguro({"type": "FeatureCollection", "features": features_pozos_evo})
 
         # Carga e integración espacial de Concesiones REPDA (Inciso D: Causa vs Efecto)
         resumen_repda = cargar_resumen_repda(clave_actual)
@@ -6032,7 +4616,7 @@ with tab_evolucion:
                     feat["properties"] = props
                     features_repda_enriquecidas.append(feat)
 
-                geojson_repda_str = json.dumps({"type": "FeatureCollection", "features": features_repda_enriquecidas})
+                geojson_repda_str = dumps_seguro({"type": "FeatureCollection", "features": features_repda_enriquecidas})
             except Exception:
                 pass
 
@@ -6041,26 +4625,25 @@ with tab_evolucion:
 
         img_evo_png, vmin_evo, vmax_evo = render_imagen_evolucion_divergente(X, Y, delta_Z_masked, bounds)
         img_iso_png, geojson_iso_bytes, shp_iso_zip = render_imagen_isolineas_evolucion(X, Y, delta_Z_masked, bounds, intervalo_iso_evo, clave_actual)
-        geotiff_evo_bytes = generar_geotiff_bytes(delta_Z_masked, bounds)
 
         img_evo_b64 = base64.b64encode(img_evo_png).decode('utf-8')
         img_iso_b64 = base64.b64encode(img_iso_png).decode('utf-8')
 
         if delim_geom is not None:
             poly_geojson_obj = {"type": "Feature", "geometry": mapping(delim_geom), "properties": {"nombre": label_delimitacion}}
-            poly_geojson_str = json.dumps(poly_geojson_obj)
-            poly_bounds_json = json.dumps(list(delim_geom.bounds))
+            poly_geojson_str = dumps_seguro(poly_geojson_obj)
+            poly_bounds_json = dumps_seguro(list(delim_geom.bounds))
             centro_lon = float(delim_geom.centroid.x)
             centro_lat = float(delim_geom.centroid.y)
         else:
             poly_geojson_str = "null"
-            poly_bounds_json = json.dumps([[bounds[0][1], bounds[0][0]], [bounds[1][1], bounds[1][0]]])
+            poly_bounds_json = dumps_seguro([bounds[0][1], bounds[0][0], bounds[1][1], bounds[1][0]])
             centro_lon = float((bounds[0][1] + bounds[1][1]) / 2.0)
             centro_lat = float((bounds[0][0] + bounds[1][0]) / 2.0)
 
         min_y, min_x = bounds[0]
         max_y, max_x = bounds[1]
-        img_coords_json = json.dumps([
+        img_coords_json = dumps_seguro([
             [min_x, max_y], [max_x, max_y], [max_x, min_y], [min_x, min_y]
         ])
 
@@ -6072,9 +4655,11 @@ with tab_evolucion:
         dic_leyenda_rocas_evo = {}
         geom_geo_evo = delim_geom if delim_geom is not None else poligono_oficial_geom
         if geom_geo_evo is not None:
-            gdf_geo_evo, col_sel_geo_evo, dic_leyenda_rocas_evo = preparar_geologia_vectorial(clave_actual, geom_geo_evo)
+            gdf_geo_evo, col_sel_geo_evo, dic_leyenda_rocas_evo = preparar_geologia_vectorial(
+                clave_actual, geom_geo_evo, geom_hash=_hash_geom_piezo(geom_geo_evo)
+            )
             if gdf_geo_evo is not None and not gdf_geo_evo.empty:
-                geojson_geo_evo_str = gdf_geo_evo.to_json()
+                geojson_geo_evo_str = json_seguro(gdf_geo_evo.to_json())
 
         leyenda_repda_html = ""
         if tiene_repda_pts:
@@ -6117,10 +4702,11 @@ with tab_evolucion:
         """
 
         if dic_leyenda_rocas_evo:
-            leyenda_html_evo += f'<div id="leg-geo" style="display: none; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">'
-            leyenda_html_evo += f'<b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo_evo})</span></b><div style="max-height: 140px; overflow-y: auto; margin-top:4px;">'
+            col_sel_geo_evo_safe = html.escape(str(col_sel_geo_evo))
+            leyenda_html_evo += '<div id="leg-geo" style="display: none; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">'
+            leyenda_html_evo += f'<b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo_evo_safe})</span></b><div style="max-height: 140px; overflow-y: auto; margin-top:4px;">'
             for roca, color in dic_leyenda_rocas_evo.items():
-                leyenda_html_evo += f'<i class="square" style="background:{color};"></i> <span {span_edit} style="font-size:9.5px;">{roca}</span><br>'
+                leyenda_html_evo += f'<i class="square" style="background:{html.escape(str(color))};"></i> <span {span_edit} style="font-size:9.5px;">{html.escape(str(roca))}</span><br>'
             leyenda_html_evo += '</div></div>'
 
         url_pmtiles_srv_tab2 = obtener_url_pmtiles()
@@ -6132,29 +4718,11 @@ with tab_evolucion:
             <meta charset="utf-8" />
             <title>Evolución Piezométrica MapLibre</title>
             <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
-            <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-            <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-            <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
-            
-            <!-- Librerías Vectoriales para Dibujo y Cálculo Geodésico -->
-            <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.css" type="text/css" />
-            <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.js"></script>
-            <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+            {MAPLIBRE_HEAD_ASSETS}
             <style>
                 body {{ margin: 0; padding: 0; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }}
                 #map {{ position: absolute; top: 0; bottom: 0; width: 100%; height: 100%; background: #ffffff; border-radius: 8px; }}
-                
-                .txt-leyenda-editable {{ 
-                    cursor: text; padding: 1px 4px; border-radius: 3px; outline: none; 
-                    border-bottom: 1px dashed transparent; transition: background-color 0.2s; 
-                }}
-                .txt-leyenda-editable:hover {{ 
-                    background-color: rgba(0,0,0,0.05); border-bottom: 1px dashed #888; 
-                }}
-                .txt-leyenda-editable:focus {{ 
-                    background-color: #ffffff; border-bottom: 1.5px solid #2980b9; 
-                    box-shadow: 0 1px 3px rgba(0,0,0,0.15); 
-                }}
+                {MAPLIBRE_BASE_CSS}
 
                 .gis-badge-popup .maplibregl-popup-content {{
                     background: rgba(255, 255, 255, 0.95) !important;
@@ -6503,6 +5071,8 @@ with tab_evolucion:
             </div>
 
             <script>
+                {MAPLIBRE_JS_ESCAPE}
+                {MAPLIBRE_PMTILES_RESOLVER_JS}
                 const z_data = {z_data_json};
                 const bounds = {bounds_json};
                 const min_y = bounds[0][0], min_x = bounds[0][1];
@@ -6543,9 +5113,6 @@ with tab_evolucion:
                     }}
                 }}
 
-                const iconExpandSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
-                const iconCompressSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
-
                 let protocol = new pmtiles.Protocol();
                 maplibregl.addProtocol("pmtiles", protocol.tile);
 
@@ -6553,28 +5120,8 @@ with tab_evolucion:
                     container: 'map',
                     style: {{
                         'version': 8,
-                        'sources': {{
-                            'base-light': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-sat': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, Maxar' }},
-                            'base-topo': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                            'base-osm': {{ 'type': 'raster', 'tiles': ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], 'tileSize': 256, 'attribution': '© OpenStreetMap' }},
-                            'base-street': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-terrain': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                            'base-ocean': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, GEBCO' }},
-                            'base-dark': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-google': {{ 'type': 'raster', 'tiles': ['https://mt1.google.com/vt/lyrs=s&x={{x}}&y={{y}}&z={{z}}'], 'tileSize': 256, 'attribution': 'Google Satellite' }}
-                        }},
-                        'layers': [
-                            {{ 'id': 'base-light-layer', 'type': 'raster', 'source': 'base-light', 'layout': {{'visibility': 'visible'}} }},
-                            {{ 'id': 'base-sat-layer', 'type': 'raster', 'source': 'base-sat', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-topo-layer', 'type': 'raster', 'source': 'base-topo', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-osm-layer', 'type': 'raster', 'source': 'base-osm', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-street-layer', 'type': 'raster', 'source': 'base-street', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-terrain-layer', 'type': 'raster', 'source': 'base-terrain', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-ocean-layer', 'type': 'raster', 'source': 'base-ocean', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-dark-layer', 'type': 'raster', 'source': 'base-dark', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-google-layer', 'type': 'raster', 'source': 'base-google', 'layout': {{'visibility': 'none'}}, 'paint': {{'raster-opacity': 0.35, 'raster-saturation': -1.0}} }}
-                        ]
+                        'sources': {MAPLIBRE_9_BASEMAPS_SOURCES_JS},
+                        'layers': {MAPLIBRE_9_BASEMAPS_LAYERS_JS}
                     }},
                     center: [{centro_lon}, {centro_lat}],
                     zoom: 9.5,
@@ -6582,46 +5129,8 @@ with tab_evolucion:
                     preserveDrawingBuffer: true
                 }});
 
-                class CustomFullscreenControl {{
-                    onAdd(mapInstance) {{
-                        this._map = mapInstance;
-                        this._container = document.createElement('div');
-                        this._container.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-                        const btn = document.createElement('button');
-                        btn.type = 'button';
-                        btn.innerHTML = iconExpandSVG;
-                        btn.title = 'Pantalla Completa';
-                        btn.style.width = '30px';
-                        btn.style.height = '30px';
-                        btn.style.display = 'flex';
-                        btn.style.alignItems = 'center';
-                        btn.style.justifyContent = 'center';
-                        btn.style.cursor = 'pointer';
-
-                        btn.addEventListener('click', () => {{
-                            if (!document.fullscreenElement) {{
-                                document.documentElement.requestFullscreen().catch(err => alert(err.message));
-                            }} else {{
-                                if (document.exitFullscreen) document.exitFullscreen();
-                            }}
-                        }});
-
-                        document.addEventListener('fullscreenchange', () => {{
-                            btn.innerHTML = document.fullscreenElement ? iconCompressSVG : iconExpandSVG;
-                            btn.title = document.fullscreenElement ? 'Salir de Pantalla Completa' : 'Pantalla Completa';
-                            setTimeout(() => {{ mapInstance.resize(); }}, 200);
-                        }});
-
-                        this._container.appendChild(btn);
-                        return this._container;
-                    }}
-                    onRemove() {{
-                        this._container.parentNode.removeChild(this._container);
-                        this._map = undefined;
-                    }}
-                }}
-
-                map.addControl(new CustomFullscreenControl(), 'top-right');
+                {MAPLIBRE_FULLSCREEN_CTRL_JS}
+                map.addControl(new FullscreenCustomControl(), 'top-right');
                 map.addControl(new maplibregl.NavigationControl(), 'top-right');
                 map.addControl(new maplibregl.ScaleControl({{ maxWidth: 100, unit: 'metric' }}), 'bottom-right');
 
@@ -6934,8 +5443,10 @@ with tab_evolucion:
                     }}
 
                     if (props.esCirculo || props.radioM) {{
-                        const radioM = props.radioM || 500;
-                        const areaHa = props.areaHa || (turf.area(feat) / 10000).toFixed(2);
+                        const radioMRaw = Number(props.radioM);
+                        const radioM = (Number.isFinite(radioMRaw) && radioMRaw > 0) ? radioMRaw : 500;
+                        const areaHaRaw = Number(props.areaHa);
+                        const areaHa = Number.isFinite(areaHaRaw) ? areaHaRaw.toFixed(2) : (turf.area(feat) / 10000).toFixed(2);
                         const radioTxt = radioM >= 1000 ? `${{(radioM / 1000).toFixed(2)}} km` : `${{radioM}} m`;
                         return {{
                             coords: turf.centroid(feat).geometry.coordinates,
@@ -7115,6 +5626,7 @@ with tab_evolucion:
                         }});
 
                         map.on('click', 'repda-layer', function(e) {{
+                            if ((typeof modoBufferActivo !== 'undefined' && modoBufferActivo) || (typeof draw !== 'undefined' && draw && typeof draw.getMode === 'function' && draw.getMode() !== 'simple_select')) return;
                             const p = e.features[0].properties;
                             const volFmt = p.volumen_m3 !== undefined ? Number(p.volumen_m3).toLocaleString('es-MX') : '--';
                             const volHm3 = p.volumen_hm3 !== undefined ? Number(p.volumen_hm3).toFixed(3) : '--';
@@ -7126,17 +5638,17 @@ with tab_evolucion:
                                 <div style="font-family:Segoe UI, sans-serif; font-size:11.5px; min-width:215px; line-height:1.45;">
                                     <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #691C32; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                         <span>🏢 Concesión REPDA</span>
-                                        <span style="font-size:9.5px; background:${{p.color}}; color:#fff; padding:1px 5px; border-radius:3px; font-weight:600;">${{p.uso}}</span>
+                                        <span style="font-size:9.5px; background:${{escH(p.color || '#3b82f6')}}; color:#fff; padding:1px 5px; border-radius:3px; font-weight:600;">${{escH(p.uso)}}</span>
                                     </div>
-                                    <div><b>Titular:</b> ${{p.titular}}</div>
-                                    <div><b>Folio Oficial:</b> <span style="font-family:monospace; color:#334155;">${{p.folio}}</span></div>
-                                    ${{p.expediente ? `<div><b>Expediente:</b> <span style="font-family:monospace; color:#475569;">${{p.expediente}}</span></div>` : ''}}
-                                    ${{p.fecha ? `<div><b>Fecha Registro:</b> ${{p.fecha}}</div>` : ''}}
+                                    <div><b>Titular:</b> ${{escH(p.titular)}}</div>
+                                    <div><b>Folio Oficial:</b> <span style="font-family:monospace; color:#334155;">${{escH(p.folio)}}</span></div>
+                                    ${{p.expediente ? `<div><b>Expediente:</b> <span style="font-family:monospace; color:#475569;">${{escH(p.expediente)}}</span></div>` : ''}}
+                                    ${{p.fecha ? `<div><b>Fecha Registro:</b> ${{escH(p.fecha)}}</div>` : ''}}
                                     <div><b>Volumen Concesionado:</b> <b style="color:#1e293b;">${{volFmt}} m³/año</b> (${{volHm3}} hm³/año)</div>
-                                    ${{p.profundidad_m > 0 ? `<div><b>Profundidad Obra:</b> ${{p.profundidad_m}} m</div>` : ''}}
-                                    <div style="margin-top:6px; padding:5px 8px; border-radius:4px; font-size:10.5px; background:#f8fafc; border-left:3px solid ${{colDiag}};">
-                                        <b>Evolución Local (Δh):</b> <span style="font-weight:700; color:${{colDiag}};">${{dhTxt}}</span><br>
-                                        <b>Diagnóstico Causa/Efecto:</b> <span style="font-weight:600; color:${{colDiag}};">${{diagTxt}}</span>
+                                    ${{Number(p.profundidad_m) > 0 ? `<div><b>Profundidad Obra:</b> ${{Number(p.profundidad_m)}} m</div>` : ''}}
+                                    <div style="margin-top:6px; padding:5px 8px; border-radius:4px; font-size:10.5px; background:#f8fafc; border-left:3px solid ${{escH(colDiag)}};">
+                                        <b>Evolución Local (Δh):</b> <span style="font-weight:700; color:${{escH(colDiag)}};">${{escH(dhTxt)}}</span><br>
+                                        <b>Diagnóstico Causa/Efecto:</b> <span style="font-weight:600; color:${{escH(colDiag)}};">${{escH(diagTxt)}}</span>
                                     </div>
                                     <div style="font-size:9.5px; color:#64748b; margin-top:4px; text-align:right;">
                                         Coordenadas: ${{Number(p.lat).toFixed(5)}}° N, ${{Number(p.lon).toFixed(5)}}° W
@@ -7148,19 +5660,12 @@ with tab_evolucion:
                                 .setHTML(html)
                                 .addTo(map);
                         }});
-                        map.on('mouseenter', 'repda-layer', function() {{ map.getCanvas().style.cursor = 'pointer'; }});
-                        map.on('mouseleave', 'repda-layer', function() {{ map.getCanvas().style.cursor = ''; }});
+                        map.on('mouseenter', 'repda-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = 'pointer'; }});
+                        map.on('mouseleave', 'repda-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = ''; }});
                     }}
 
                     // REPDA Nacional Completo MVT (PMTiles 461,914 concesiones)
-                    let pmtilesUrlTab2 = '{url_pmtiles_srv_tab2}';
-                    if (!pmtilesUrlTab2.startsWith('http://') && !pmtilesUrlTab2.startsWith('https://')) {{
-                        let baseOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '';
-                        if (!baseOrigin && document.referrer) {{
-                            try {{ baseOrigin = new URL(document.referrer).origin; }} catch (err) {{}}
-                        }}
-                        pmtilesUrlTab2 = (baseOrigin || '') + pmtilesUrlTab2;
-                    }}
+                    let pmtilesUrlTab2 = resolvePmtilesUrl({dumps_seguro(url_pmtiles_srv_tab2)});
                     map.addSource('repda-nacional-src', {{
                         type: 'vector',
                         url: 'pmtiles://' + pmtilesUrlTab2,
@@ -7209,6 +5714,7 @@ with tab_evolucion:
                     }});
 
                     map.on('click', 'repda-nacional-layer', function(e) {{
+                        if ((typeof modoBufferActivo !== 'undefined' && modoBufferActivo) || (typeof draw !== 'undefined' && draw && typeof draw.getMode === 'function' && draw.getMode() !== 'simple_select')) return;
                         const p = e.features[0].properties;
                         const volM3 = p.v ? Number(p.v).toLocaleString('es-MX') : '--';
                         const volHm3 = p.v ? (Number(p.v) / 1e6).toFixed(3) : '--';
@@ -7220,19 +5726,19 @@ with tab_evolucion:
                                 <div style="font-family:Segoe UI,sans-serif; font-size:11.5px; min-width:220px; line-height:1.45;">
                                     <div style="font-weight:700; color:#166534; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #166534; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                         <span>🇲🇽 Concesión REPDA Nacional</span>
-                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{p.f || '--'}}</span>
+                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{escH(p.f || '--')}}</span>
                                     </div>
-                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{p.t || '--'}}</span></div>
-                                    ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{p.e}}</div>` : ''}}
-                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{p.u || '--'}}</span></div>
+                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{escH(p.t || '--')}}</span></div>
+                                    ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{escH(p.e)}}</div>` : ''}}
+                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{escH(p.u || '--')}}</span></div>
                                     <div style="margin-bottom:2px;"><b>Volumen Anual:</b> <b>${{volM3}}</b> m³/año (${{volHm3}} hm³/año)</div>
                                     <div style="font-size:9.5px; color:#64748b; margin-top:4px;">Coordenadas: ${{latFmt}}° N, ${{lonFmt}}° W</div>
                                 </div>
                             `)
                             .addTo(map);
                     }});
-                    map.on('mouseenter', 'repda-nacional-layer', function() {{ map.getCanvas().style.cursor = 'pointer'; }});
-                    map.on('mouseleave', 'repda-nacional-layer', function() {{ map.getCanvas().style.cursor = ''; }});
+                    map.on('mouseenter', 'repda-nacional-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = 'pointer'; }});
+                    map.on('mouseleave', 'repda-nacional-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = ''; }});
 
                     if (polyBounds) {{
                         map.fitBounds([[polyBounds[0], polyBounds[1]], [polyBounds[2], polyBounds[3]]], {{ padding: 35 }});
@@ -7243,7 +5749,7 @@ with tab_evolucion:
                 if (selBasemap) {{
                     selBasemap.addEventListener('change', (e) => {{
                         const selected = e.target.value;
-                        const basemaps = ['base-light-layer', 'base-sat-layer', 'base-topo-layer', 'base-osm-layer', 'base-street-layer', 'base-terrain-layer', 'base-ocean-layer', 'base-dark-layer', 'base-google-layer'];
+                        const basemaps = {MAPLIBRE_9_BASEMAPS_IDS_JS};
                         basemaps.forEach(id => {{
                             if (map.getLayer(id)) {{
                                 map.setLayoutProperty(id, 'visibility', id === selected ? 'visible' : 'none');
@@ -7300,7 +5806,9 @@ with tab_evolucion:
                     }});
                 }}
 
+                const _enModoDibujoEvo = () => (typeof modoBufferActivo !== 'undefined' && modoBufferActivo) || (typeof draw !== 'undefined' && draw && typeof draw.getMode === 'function' && draw.getMode() !== 'simple_select');
                 map.on('click', 'geo-fill', (e) => {{
+                    if (_enModoDibujoEvo()) return;
                     const puntosClickeados = map.queryRenderedFeatures(e.point, {{
                         layers: ['pozos-layer', 'repda-layer', 'repda-nacional-layer'].filter(id => map.getLayer(id))
                     }});
@@ -7325,21 +5833,21 @@ with tab_evolucion:
                         <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:200px;">
                             <div style="display:flex; align-items:center; justify-content:space-between; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
                                 <div style="display:flex; align-items:center; gap:6px;">
-                                    <span style="width:13px; height:13px; background:${{colorHex}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
-                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{formacion}}</h4>
+                                    <span style="width:13px; height:13px; background:${{escH(colorHex)}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
+                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escH(formacion)}}</h4>
                                 </div>
-                                <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{claveSgm}}</span>
+                                <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{escH(claveSgm)}}</span>
                             </div>
-                            <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{litologia}}</span><br>
-                            <b>Tipo de Roca:</b> ${{roca}}<br>
-                            <b>Edad Geológica:</b> ${{edadGeo}}<br>
+                            <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{escH(litologia)}}</span><br>
+                            <b>Tipo de Roca:</b> ${{escH(roca)}}<br>
+                            <b>Edad Geológica:</b> ${{escH(edadGeo)}}<br>
                             <span style="color:#64748B; font-size:10px;">Coords: ${{e.lngLat.lat.toFixed(4)}}°, ${{e.lngLat.lng.toFixed(4)}}°</span>
                         </div>
                     `;
                     new maplibregl.Popup({{ className: 'gis-badge-popup' }}).setLngLat(e.lngLat).setHTML(html).addTo(map);
                 }});
-                map.on('mouseenter', 'geo-fill', () => {{ map.getCanvas().style.cursor = 'pointer'; }});
-                map.on('mouseleave', 'geo-fill', () => {{ map.getCanvas().style.cursor = ''; }});
+                map.on('mouseenter', 'geo-fill', () => {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = 'pointer'; }});
+                map.on('mouseleave', 'geo-fill', () => {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = ''; }});
 
                 map.on('mousemove', (e) => {{
                     document.getElementById('hud-lon').innerText = e.lngLat.lng.toFixed(5) + '°';
@@ -7363,18 +5871,19 @@ with tab_evolucion:
                 }});
 
                 map.on('click', 'pozos-layer', function(e) {{
+                    if ((typeof modoBufferActivo !== 'undefined' && modoBufferActivo) || (typeof draw !== 'undefined' && draw && typeof draw.getMode === 'function' && draw.getMode() !== 'simple_select')) return;
                     const p = e.features[0].properties;
                     const html = `
                         <div style="font-family:Segoe UI, sans-serif; font-size:11.5px; min-width:190px;">
                             <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1px solid #e2e8f0; padding-bottom:2px;">
-                                📍 Pozo: ${{p.Pozo}}
+                                📍 Pozo: ${{escH(p.Pozo)}}
                             </div>
-                            <div><b>Carga ${{p.Carga_{anio_t1}_msnm !== undefined ? '{anio_t1}' : ''}}:</b> ${{p.Carga_{anio_t1}_msnm}} msnm</div>
-                            <div><b>Carga ${{p.Carga_{anio_t2}_msnm !== undefined ? '{anio_t2}' : ''}}:</b> ${{p.Carga_{anio_t2}_msnm}} msnm</div>
+                            <div><b>Carga ${{p.Carga_{anio_t1}_msnm !== undefined ? '{anio_t1}' : ''}}:</b> ${{escH(p.Carga_{anio_t1}_msnm)}} msnm</div>
+                            <div><b>Carga ${{p.Carga_{anio_t2}_msnm !== undefined ? '{anio_t2}' : ''}}:</b> ${{escH(p.Carga_{anio_t2}_msnm)}} msnm</div>
                             <div style="margin-top:5px; padding-top:4px; border-top:1px dashed #cbd5e1;">
-                                <b>Evolución Total (Δh):</b> <span style="font-weight:700; color:${{p.Delta_h_m < 0 ? '#990000' : '#0055aa'}};">${{p.Delta_h_m}} m</span><br>
-                                <b>Tasa Anual:</b> ${{p.Tasa_m_anio}} m/año<br>
-                                <b>Condición:</b> <span style="font-weight:600;">${{p.Condicion}}</span>
+                                <b>Evolución Total (Δh):</b> <span style="font-weight:700; color:${{p.Delta_h_m < 0 ? '#990000' : '#0055aa'}};">${{escH(p.Delta_h_m)}} m</span><br>
+                                <b>Tasa Anual:</b> ${{escH(p.Tasa_m_anio)}} m/año<br>
+                                <b>Condición:</b> <span style="font-weight:600;">${{escH(p.Condicion)}}</span>
                             </div>
                         </div>
                     `;
@@ -7384,8 +5893,8 @@ with tab_evolucion:
                         .addTo(map);
                 }});
 
-                map.on('mouseenter', 'pozos-layer', function() {{ map.getCanvas().style.cursor = 'pointer'; }});
-                map.on('mouseleave', 'pozos-layer', function() {{ map.getCanvas().style.cursor = ''; }});
+                map.on('mouseenter', 'pozos-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = 'pointer'; }});
+                map.on('mouseleave', 'pozos-layer', function() {{ if (!_enModoDibujoEvo()) map.getCanvas().style.cursor = ''; }});
 
                 const legContenedor = document.querySelector('.legend-panel');
                 if (legContenedor) {{
@@ -7397,7 +5906,7 @@ with tab_evolucion:
         </body>
         </html>
         """
-        components.html(html_maplibre_evo, height=650)
+        renderizar_html_iframe(html_maplibre_evo, height=650)
 
         st.markdown("<div style='margin-top: 14px;'></div>", unsafe_allow_html=True)
         col_an1, col_an2 = st.columns([1.15, 1.85], gap="large")
@@ -7409,7 +5918,7 @@ with tab_evolucion:
                 if not df_conos.empty:
                     df_tabla_conos = df_conos[['Pozo', f'Carga_{anio_t1}_msnm', f'Carga_{anio_t2}_msnm', 'Delta_h_m', 'Tasa_m_anio', 'Condicion']].copy()
                     df_tabla_conos.columns = ['Pozo', f'Carga {anio_t1}', f'Carga {anio_t2}', 'Δh (m)', 'Tasa (m/año)', 'Severidad']
-                    st.dataframe(df_tabla_conos, use_container_width=True, hide_index=True, height=260)
+                    st.dataframe(df_tabla_conos, width="stretch", hide_index=True, height=260)
                 else:
                     st.success("🎉 No se registraron conos de abatimiento ni descensos piezométricos en los pozos evaluados.")
             else:
@@ -7444,56 +5953,74 @@ with tab_evolucion:
                     plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)"
                 )
                 fig_dist.update_traces(texttemplate='%{text:,.1f} km²', textposition='outside')
-                st.plotly_chart(fig_dist, use_container_width=True)
+                st.plotly_chart(fig_dist, width="stretch")
 
         st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
         with st.container(border=True):
-            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y TABULARES (CERO-RERUN)</p>", unsafe_allow_html=True)
+            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y TABULARES (BAJO DEMANDA)</p>", unsafe_allow_html=True)
             c_d1, c_d2, c_d3, c_d4, c_d5 = st.columns(5)
 
-            btn_tif = generar_enlace_descarga(
-                geotiff_evo_bytes, f"geotiff_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.tif",
-                "image/tiff", "🗺️ GeoTIFF Δh (Ráster 32-bit)"
+            c_d1.download_button(
+                label="🗺️ GeoTIFF Δh (Ráster 32-bit)",
+                data=lambda _dz=delta_Z_masked, _bnd=bounds: generar_geotiff_bytes(_dz, _bnd),
+                file_name=f"geotiff_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.tif",
+                mime="image/tiff",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_tab2_tif_{clave_actual}_{anio_t1}_{anio_t2}",
             )
-            c_d1.markdown(btn_tif, unsafe_allow_html=True)
 
             if shp_iso_zip:
-                btn_shp = generar_enlace_descarga(
-                    shp_iso_zip, f"isolineas_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.zip",
-                    "application/zip", "📦 Shapefile ZIP Isolíneas"
+                c_d2.download_button(
+                    label="📦 Shapefile ZIP Isolíneas",
+                    data=shp_iso_zip,
+                    file_name=f"isolineas_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab2_shp_{clave_actual}_{anio_t1}_{anio_t2}",
                 )
-                c_d2.markdown(btn_shp, unsafe_allow_html=True)
             else:
                 c_d2.info("SHP no disponible")
 
-            btn_json = generar_enlace_descarga(
-                geojson_iso_bytes, f"isolineas_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.geojson",
-                "application/json", "🌐 GeoJSON Isolíneas"
+            c_d3.download_button(
+                label="🌐 GeoJSON Isolíneas",
+                data=geojson_iso_bytes,
+                file_name=f"isolineas_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.geojson",
+                mime="application/json",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_tab2_json_{clave_actual}_{anio_t1}_{anio_t2}",
             )
-            c_d3.markdown(btn_json, unsafe_allow_html=True)
 
             if not df_pz_evo.empty:
-                csv_bytes = df_pz_evo.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-                btn_csv = generar_enlace_descarga(
-                    csv_bytes, f"diagnostico_pozos_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.csv",
-                    "text/csv", "📊 CSV Diagnóstico Pozos"
+                c_d4.download_button(
+                    label="📊 CSV Diagnóstico Pozos",
+                    data=lambda _df_e=df_pz_evo: _sanear_df_csv(_df_e).to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig'),
+                    file_name=f"diagnostico_pozos_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab2_csv_{clave_actual}_{anio_t1}_{anio_t2}",
                 )
-                c_d4.markdown(btn_csv, unsafe_allow_html=True)
             else:
                 c_d4.info("Sin pozos a exportar")
 
-            kmz_evo_bytes = generar_kmz_evolucion(
-                clave_actual, nombre_actual, anio_t1, anio_t2,
-                bounds, img_evo_png, geojson_iso_bytes,
-                df_pz_evo, delim_geom=delim_geom, resumen_repda=resumen_repda,
-                geojson_repda_str=geojson_repda_str if tiene_repda_pts else None,
-                geojson_geo=geojson_geo_evo_str
+            c_d5.download_button(
+                label="🌐 Paquete KMZ (Google Earth)",
+                data=lambda _clv=clave_actual, _nom=nombre_actual, _t1=anio_t1, _t2=anio_t2, _b=bounds, _ip=img_evo_png, _gib=geojson_iso_bytes, _df_e=df_pz_evo, _dg=delim_geom, _rr=resumen_repda, _gr=(geojson_repda_str if tiene_repda_pts else None), _gg=geojson_geo_evo_str: generar_kmz_evolucion(
+                    _clv, _nom, _t1, _t2,
+                    _b, _ip, _gib,
+                    _df_e, delim_geom=_dg, resumen_repda=_rr,
+                    geojson_repda_str=_gr,
+                    geojson_geo=_gg
+                ),
+                file_name=f"evolucion_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.kmz",
+                mime="application/vnd.google-earth.kmz",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_tab2_kmz_{clave_actual}_{anio_t1}_{anio_t2}",
             )
-            btn_kmz_evo = generar_enlace_descarga(
-                kmz_evo_bytes, f"evolucion_delta_h_{clave_actual}_{anio_t1}_{anio_t2}.kmz",
-                "application/vnd.google-earth.kmz", "🌐 Paquete KMZ (Google Earth)"
-            )
-            c_d5.markdown(btn_kmz_evo, unsafe_allow_html=True)
 
         # =======================================================
         # 🏢 INCISO D: CORRELACIÓN ESPACIAL CAUSA VS EFECTO (REPDA)
@@ -7584,7 +6111,7 @@ with tab_evolucion:
                 df_u_show.columns = ["Uso", "Volumen (hm³/año)", "% Total"]
                 df_u_show["Volumen (hm³/año)"] = df_u_show["Volumen (hm³/año)"].apply(lambda x: f"{x:,.2f}")
                 df_u_show["% Total"] = df_u_show["% Total"].apply(lambda x: f"{x:.1f}%")
-                st.dataframe(df_u_show, use_container_width=True, hide_index=True, height=240)
+                st.dataframe(df_u_show, width="stretch", hide_index=True, height=240)
             else:
                 st.info("No se encontró desglose volumétrico por uso en el registro REPDA para este acuífero.")
 
@@ -7605,164 +6132,23 @@ with tab_evolucion:
                     plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)"
                 )
                 fig_rep_u.update_traces(texttemplate='%{text:,.2f} hm³', textposition='outside')
-                st.plotly_chart(fig_rep_u, use_container_width=True)
+                st.plotly_chart(fig_rep_u, width="stretch")
             else:
                 st.info("Sin datos para graficar la distribución de usos.")
 
         if tiene_repda_pts:
             st.markdown("<div style='margin-top: 8px;'></div>", unsafe_allow_html=True)
-            geojson_repda_bytes = geojson_repda_str.encode('utf-8')
-            btn_repda_json = generar_enlace_descarga(
-                geojson_repda_bytes, f"concesiones_repda_{clave_actual}.geojson",
-                "application/json", "🏢 Descargar Concesiones REPDA con Diagnóstico Δh (GeoJSON)"
+            st.download_button(
+                label="🏢 Descargar Concesiones REPDA con Diagnóstico Δh (GeoJSON)",
+                data=lambda _gr=geojson_repda_str: _gr.encode('utf-8'),
+                file_name=f"concesiones_repda_{clave_actual}.geojson",
+                mime="application/json",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_tab2_repda_json_{clave_actual}_{anio_t1}_{anio_t2}",
             )
-            st.markdown(btn_repda_json, unsafe_allow_html=True)
 
     renderizar_pestaña_evolucion()
-
-# =======================================================
-# 🎯 INCISO C: DIAGNÓSTICO DE ZONAS CIEGAS Y COBERTURA DE LA RED
-# =======================================================
-def calcular_cobertura_y_zonas_ciegas(df_pozos, radio_km, geom_acuifero, min_area_vacio_km2=25.0):
-    import pyproj
-    from shapely.geometry import Point, Polygon, MultiPolygon
-    from shapely.ops import unary_union, transform
-
-    if geom_acuifero is None or geom_acuifero.is_empty:
-        return None
-
-    centro_lon = float(geom_acuifero.centroid.x)
-    centro_lat = float(geom_acuifero.centroid.y)
-
-    utm_zone = int((centro_lon + 180) / 6) + 1
-    epsg_utm = 32600 + utm_zone if centro_lat >= 0 else 32700 + utm_zone
-
-    to_utm = pyproj.Transformer.from_crs('EPSG:4326', f'EPSG:{epsg_utm}', always_xy=True).transform
-    to_wgs = pyproj.Transformer.from_crs(f'EPSG:{epsg_utm}', 'EPSG:4326', always_xy=True).transform
-
-    try:
-        poly_acuifero_utm = transform(to_utm, geom_acuifero)
-    except Exception:
-        return None
-
-    area_total_km2 = float(poly_acuifero_utm.area / 1e6)
-    if area_total_km2 <= 0:
-        return None
-
-    radio_m = float(radio_km) * 1000.0
-    bufs_utm_list = []
-
-    df_unicos = df_pozos.dropna(subset=['Longitud', 'Latitud']).drop_duplicates(subset=['Longitud', 'Latitud']) if (df_pozos is not None and isinstance(df_pozos, pd.DataFrame) and not df_pozos.empty) else pd.DataFrame()
-
-    if df_unicos.empty:
-        # Acuífero sin red oficial: 100% zona ciega, malla regular óptima de pozos propuestos
-        cubierta_utm = Polygon()
-        ciega_utm = poly_acuifero_utm
-        area_cubierta_km2 = 0.0
-        area_ciega_km2 = area_total_km2
-        pct_cubierta = 0.0
-        pct_ciega = 100.0
-        cubierta_wgs = None
-        ciega_wgs = geom_acuifero
-        df_propuestas, _ = generar_propuesta_red_inicial(geom_acuifero, radio_km=radio_km)
-    else:
-        bufs_utm_list = []
-        for _, r in df_unicos.iterrows():
-            try:
-                p_utm = transform(to_utm, Point(float(r['Longitud']), float(r['Latitud'])))
-                bufs_utm_list.append(p_utm.buffer(radio_m, quad_segs=16))
-            except Exception:
-                continue
-
-        union_bufs_utm = unary_union(bufs_utm_list) if bufs_utm_list else Polygon()
-
-        try:
-            cubierta_utm = poly_acuifero_utm.intersection(union_bufs_utm)
-        except Exception:
-            cubierta_utm = Polygon()
-
-        try:
-            ciega_utm = poly_acuifero_utm.difference(union_bufs_utm)
-        except Exception:
-            ciega_utm = Polygon()
-
-        area_cubierta_km2 = float(cubierta_utm.area / 1e6) if (cubierta_utm and not cubierta_utm.is_empty) else 0.0
-        area_ciega_km2 = float(ciega_utm.area / 1e6) if (ciega_utm and not ciega_utm.is_empty) else 0.0
-
-        pct_cubierta = (area_cubierta_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
-        pct_ciega = (area_ciega_km2 / area_total_km2 * 100.0) if area_total_km2 > 0 else 0.0
-
-        cubierta_wgs = transform(to_wgs, cubierta_utm) if (cubierta_utm and not cubierta_utm.is_empty) else None
-        ciega_wgs = transform(to_wgs, ciega_utm) if (ciega_utm and not ciega_utm.is_empty) else None
-
-        propuestas = []
-        if ciega_utm and not ciega_utm.is_empty:
-            geoms_ciegas = [ciega_utm] if ciega_utm.geom_type == 'Polygon' else [g for g in ciega_utm.geoms if g.geom_type in ['Polygon', 'MultiPolygon']]
-            geoms_ordenadas = sorted(geoms_ciegas, key=lambda g: g.area, reverse=True)
-
-            pts_pozos_utm = [transform(to_utm, Point(float(r['Longitud']), float(r['Latitud']))) for _, r in df_unicos.iterrows()]
-
-            idx_p = 1
-            for g_vacio in geoms_ordenadas:
-                a_vacio_km2 = float(g_vacio.area / 1e6)
-                if a_vacio_km2 >= float(min_area_vacio_km2):
-                    p_rep_utm = g_vacio.representative_point()
-                    p_rep_wgs = transform(to_wgs, p_rep_utm)
-
-                    d_min_m = min([p_rep_utm.distance(p_exist) for p_exist in pts_pozos_utm]) if pts_pozos_utm else 0.0
-                    d_min_km = d_min_m / 1000.0
-
-                    if a_vacio_km2 >= 150.0 or d_min_km >= radio_km * 2.5:
-                        prioridad = "Muy Alta"
-                    elif a_vacio_km2 >= 75.0 or d_min_km >= radio_km * 1.8:
-                        prioridad = "Alta"
-                    elif a_vacio_km2 >= 35.0:
-                        prioridad = "Media"
-                    else:
-                        prioridad = "Moderada"
-
-                    propuestas.append({
-                        'ID': f"PROP-{idx_p:02d}",
-                        'Longitud': round(float(p_rep_wgs.x), 5),
-                        'Latitud': round(float(p_rep_wgs.y), 5),
-                        'Area_Vacio_km2': round(a_vacio_km2, 1),
-                        'Dist_Pozo_km': round(d_min_km, 1),
-                        'Prioridad': prioridad
-                    })
-                    idx_p += 1
-
-        df_propuestas = pd.DataFrame(propuestas)
-
-    n_pozos = len(df_unicos)
-    densidad_pozos_1000km2 = (n_pozos / area_total_km2 * 1000.0) if area_total_km2 > 0 else 0.0
-    km2_por_pozo = (area_total_km2 / n_pozos) if n_pozos > 0 else 0.0
-
-    if pct_cubierta >= 70.0:
-        diagnostico_txt = "Cobertura Alta (Suficiente)"
-        color_diag = "#166534"
-    elif pct_cubierta >= 45.0:
-        diagnostico_txt = "Cobertura Moderada (Aceptable)"
-        color_diag = "#b45309"
-    else:
-        diagnostico_txt = "Cobertura Deficiente (Crítica)"
-        color_diag = "#991b1b"
-
-    return {
-        'area_total_km2': area_total_km2,
-        'area_cubierta_km2': area_cubierta_km2,
-        'area_ciega_km2': area_ciega_km2,
-        'pct_cubierta': pct_cubierta,
-        'pct_ciega': pct_ciega,
-        'n_pozos': n_pozos,
-        'densidad_1000km2': densidad_pozos_1000km2,
-        'km2_por_pozo': km2_por_pozo,
-        'diagnostico': diagnostico_txt,
-        'color_diagnostico': color_diag,
-        'cubierta_wgs': cubierta_wgs,
-        'ciega_wgs': ciega_wgs,
-        'df_propuestas': df_propuestas,
-        'epsg_utm': epsg_utm
-    }
 
 with tab_cobertura:
     @st.fragment
@@ -7825,7 +6211,7 @@ with tab_cobertura:
 
         df_unicos = df_pozos_cob.dropna(subset=['Longitud', 'Latitud']).drop_duplicates(subset=['Longitud', 'Latitud']) if not df_pozos_cob.empty else pd.DataFrame()
 
-        if modo_delim == "Polígono Oficial del Acuífero" or df_unicos.empty or geom_oficial is not None:
+        if modo_delim == "Polígono Oficial del Acuífero" or df_unicos.empty:
             geom_activa = geom_oficial
         else:
             x_pozos = df_unicos['Longitud'].values
@@ -7883,13 +6269,16 @@ with tab_cobertura:
 
         # Preparación GeoJSON
         gdf_ac_poly = gpd.GeoDataFrame([{'NOMBRE': 'Acuífero'}], geometry=[geom_activa], crs="EPSG:4326")
-        geojson_acuifero_str = gdf_ac_poly.to_json()
+        geojson_acuifero_str = json_seguro(gdf_ac_poly.to_json())
 
         gdf_cub = None
         if res['cubierta_wgs'] is not None and not res['cubierta_wgs'].is_empty:
-            geoms_c = [res['cubierta_wgs']] if res['cubierta_wgs'].geom_type == 'Polygon' else list(res['cubierta_wgs'].geoms)
-            gdf_cub = gpd.GeoDataFrame([{'ID': i, 'TIPO': 'Cobertura Activa'} for i in range(len(geoms_c))], geometry=geoms_c, crs="EPSG:4326")
-            geojson_cubierta_str = gdf_cub.to_json()
+            geoms_c = [res['cubierta_wgs']] if res['cubierta_wgs'].geom_type == 'Polygon' else [g for g in res['cubierta_wgs'].geoms if g.geom_type in ['Polygon', 'MultiPolygon']]
+            if geoms_c:
+                gdf_cub = gpd.GeoDataFrame([{'ID': i, 'TIPO': 'Cobertura Activa'} for i in range(len(geoms_c))], geometry=geoms_c, crs="EPSG:4326")
+                geojson_cubierta_str = json_seguro(gdf_cub.to_json())
+            else:
+                geojson_cubierta_str = '{"type":"FeatureCollection","features":[]}'
         else:
             geojson_cubierta_str = '{"type":"FeatureCollection","features":[]}'
 
@@ -7897,7 +6286,7 @@ with tab_cobertura:
         if res['ciega_wgs'] is not None and not res['ciega_wgs'].is_empty:
             geoms_ci = [res['ciega_wgs']] if res['ciega_wgs'].geom_type == 'Polygon' else [g for g in res['ciega_wgs'].geoms if g.geom_type in ['Polygon', 'MultiPolygon']]
             gdf_cie = gpd.GeoDataFrame([{'ID': i, 'TIPO': 'Zona Ciega'} for i, g in enumerate(geoms_ci)], geometry=geoms_ci, crs="EPSG:4326")
-            geojson_ciega_str = gdf_cie.to_json()
+            geojson_ciega_str = json_seguro(gdf_cie.to_json())
         else:
             geojson_ciega_str = '{"type":"FeatureCollection","features":[]}'
 
@@ -7913,7 +6302,7 @@ with tab_cobertura:
                     "Lon": round(float(r['Longitud']), 5)
                 }
             })
-        geojson_pozos_str = json.dumps({"type": "FeatureCollection", "features": features_pz})
+        geojson_pozos_str = dumps_seguro({"type": "FeatureCollection", "features": features_pz})
 
         features_prop = []
         for _, r in res['df_propuestas'].iterrows():
@@ -7927,7 +6316,7 @@ with tab_cobertura:
                     "Prioridad": str(r['Prioridad'])
                 }
             })
-        geojson_propuestas_str = json.dumps({"type": "FeatureCollection", "features": features_prop})
+        geojson_propuestas_str = dumps_seguro({"type": "FeatureCollection", "features": features_prop})
 
         features_add = []
         for pt in st.session_state.get("marcadores_piezo", []):
@@ -7936,12 +6325,12 @@ with tab_cobertura:
             features_add.append({
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [pt['lon'], pt['lat']]},
-                "properties": {"nombre": pt['nombre'], "tipo": pt.get('tipo', 'Desconocido'), "color": color}
+                "properties": {"nombre": pt['nombre'], "tipo": pt.get('tipo', 'Desconocido'), "fuente": fuente, "color": color}
             })
-        geojson_add_str = json.dumps({"type": "FeatureCollection", "features": features_add})
+        geojson_add_str = dumps_seguro({"type": "FeatureCollection", "features": features_add})
 
         bounds_lim = list(geom_activa.bounds)
-        poly_bounds_str = json.dumps(bounds_lim)
+        poly_bounds_str = dumps_seguro(bounds_lim)
         centro_lon = float(geom_activa.centroid.x)
         centro_lat = float(geom_activa.centroid.y)
 
@@ -7952,7 +6341,8 @@ with tab_cobertura:
         if not res['df_propuestas'].empty:
             pts_geom_prop = [Point(xy) for xy in zip(res['df_propuestas']['Longitud'], res['df_propuestas']['Latitud'])]
             gdf_prop = gpd.GeoDataFrame(res['df_propuestas'], geometry=pts_geom_prop, crs="EPSG:4326")
-            shp_propuestas_zip = empaquetar_shapefile_zip(gdf_prop, f"propuesta_nuevos_pozos_{clave_actual}")
+            gdf_prop_shp = gdf_prop.rename(columns={"Area_Vacio_km2": "AREA_VACIO", "Dist_Pozo_km": "DIST_POZO"})
+            shp_propuestas_zip = empaquetar_shapefile_zip(gdf_prop_shp, f"propuesta_nuevos_pozos_{clave_actual}")
         else:
             shp_propuestas_zip = None
 
@@ -7967,9 +6357,11 @@ with tab_cobertura:
         col_sel_geo_cob = "LITOLOGIA"
         dic_leyenda_rocas_cob = {}
         if geom_activa is not None:
-            gdf_geo_cob, col_sel_geo_cob, dic_leyenda_rocas_cob = preparar_geologia_vectorial(clave_actual, geom_activa)
+            gdf_geo_cob, col_sel_geo_cob, dic_leyenda_rocas_cob = preparar_geologia_vectorial(
+                clave_actual, geom_activa, geom_hash=_hash_geom_piezo(geom_activa)
+            )
             if gdf_geo_cob is not None and not gdf_geo_cob.empty:
-                geojson_geo_cob_str = gdf_geo_cob.to_json()
+                geojson_geo_cob_str = json_seguro(gdf_geo_cob.to_json())
 
         hay_manual_cob = any(pt.get("fuente") != "csv" for pt in st.session_state.get("marcadores_piezo", []))
         hay_csv_cob = any(pt.get("fuente") == "csv" for pt in st.session_state.get("marcadores_piezo", []))
@@ -7981,10 +6373,11 @@ with tab_cobertura:
 
         leyenda_geo_cob_html = ""
         if dic_leyenda_rocas_cob:
+            col_sel_geo_cob_safe = html.escape(str(col_sel_geo_cob))
             leyenda_geo_cob_html = f'''<div id="leg-geo" style="display: none; margin-top:4px; border-top: 1px solid #eee; padding-top:4px;">
-                <b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo_cob})</span></b><div style="max-height: 140px; overflow-y: auto; margin-top:4px;">'''
+                <b style="color:#691C32; font-size:11px;"><span {span_edit}>Geología SGM ({col_sel_geo_cob_safe})</span></b><div style="max-height: 140px; overflow-y: auto; margin-top:4px;">'''
             for roca, color in dic_leyenda_rocas_cob.items():
-                leyenda_geo_cob_html += f'<i class="square" style="background:{color};"></i> <span {span_edit} style="font-size:9.5px;">{roca}</span><br>'
+                leyenda_geo_cob_html += f'<i class="square" style="background:{html.escape(str(color))};"></i> <span {span_edit} style="font-size:9.5px;">{html.escape(str(roca))}</span><br>'
             leyenda_geo_cob_html += '</div></div>'
 
         chk_repda_html = f'<label id="lbl-repda" style="display:flex;"><input type="checkbox" id="chk-repda"> 🏢 Concesiones REPDA ({n_repda_tab3:,})</label>' if tiene_repda_tab3 else ''
@@ -7999,29 +6392,11 @@ with tab_cobertura:
             <meta charset="utf-8" />
             <title>Diagnóstico de Zonas Ciegas MapLibre</title>
             <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
-            <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-            <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-            <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
-            
-            <!-- Librerías Vectoriales para Dibujo y Cálculo Geodésico -->
-            <link rel="stylesheet" href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.css" type="text/css" />
-            <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.4.3/mapbox-gl-draw.js"></script>
-            <script src="https://cdn.jsdelivr.net/npm/@turf/turf@6.5.0/turf.min.js"></script>
+            {MAPLIBRE_HEAD_ASSETS}
             <style>
                 body {{ margin: 0; padding: 0; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; }}
                 #map {{ position: absolute; top: 0; bottom: 0; width: 100%; height: 100%; background: #ffffff; border-radius: 8px; }}
-
-                .txt-leyenda-editable {{ 
-                    cursor: text; padding: 1px 4px; border-radius: 3px; outline: none; 
-                    border-bottom: 1px dashed transparent; transition: background-color 0.2s; 
-                }}
-                .txt-leyenda-editable:hover {{ 
-                    background-color: rgba(0,0,0,0.05); border-bottom: 1px dashed #888; 
-                }}
-                .txt-leyenda-editable:focus {{ 
-                    background-color: #ffffff; border-bottom: 1.5px solid #2980b9; 
-                    box-shadow: 0 1px 3px rgba(0,0,0,0.15); 
-                }}
+                {MAPLIBRE_BASE_CSS}
 
                 .gis-badge-popup .maplibregl-popup-content {{
                     background: rgba(255, 255, 255, 0.96) !important;
@@ -8335,6 +6710,8 @@ with tab_cobertura:
             </div>
 
             <script>
+                {MAPLIBRE_JS_ESCAPE}
+                {MAPLIBRE_PMTILES_RESOLVER_JS}
                 // Registrar protocolo PMTiles para teselas vectoriales de alto rendimiento
                 let protocol = new pmtiles.Protocol();
                 maplibregl.addProtocol("pmtiles", protocol.tile);
@@ -8352,90 +6729,14 @@ with tab_cobertura:
                     container: 'map',
                     style: {{
                         'version': 8,
-                        'sources': {{
-                            'base-light': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-sat': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, Maxar' }},
-                            'base-topo': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                            'base-osm': {{ 'type': 'raster', 'tiles': ['https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png'], 'tileSize': 256, 'attribution': '© OpenStreetMap' }},
-                            'base-street': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-terrain': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, USGS' }},
-                            'base-ocean': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri, GEBCO' }},
-                            'base-dark': {{ 'type': 'raster', 'tiles': ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}'], 'tileSize': 256, 'attribution': 'Esri' }},
-                            'base-google': {{ 'type': 'raster', 'tiles': ['https://mt1.google.com/vt/lyrs=s&x={{x}}&y={{y}}&z={{z}}'], 'tileSize': 256, 'attribution': 'Google Satellite' }}
-                        }},
-                        'layers': [
-                            {{ 'id': 'base-light-layer', 'type': 'raster', 'source': 'base-light', 'layout': {{'visibility': 'visible'}} }},
-                            {{ 'id': 'base-sat-layer', 'type': 'raster', 'source': 'base-sat', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-topo-layer', 'type': 'raster', 'source': 'base-topo', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-osm-layer', 'type': 'raster', 'source': 'base-osm', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-street-layer', 'type': 'raster', 'source': 'base-street', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-terrain-layer', 'type': 'raster', 'source': 'base-terrain', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-ocean-layer', 'type': 'raster', 'source': 'base-ocean', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-dark-layer', 'type': 'raster', 'source': 'base-dark', 'layout': {{'visibility': 'none'}} }},
-                            {{ 'id': 'base-google-layer', 'type': 'raster', 'source': 'base-google', 'layout': {{'visibility': 'none'}}, 'paint': {{'raster-opacity': 0.35, 'raster-saturation': -1.0}} }}
-                        ]
+                        'sources': {MAPLIBRE_9_BASEMAPS_SOURCES_JS},
+                        'layers': {MAPLIBRE_9_BASEMAPS_LAYERS_JS}
                     }},
                     center: [{centro_lon}, {centro_lat}],
                     zoom: 9
                 }});
 
-                const iconExpandSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
-                const iconCompressSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
-
-                class FullscreenCustomControl {{
-                    onAdd(mapInstance) {{
-                        this._map = mapInstance;
-                        this._container = document.createElement('div');
-                        this._container.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-                        
-                        const btn = document.createElement('button');
-                        btn.type = 'button';
-                        btn.innerHTML = iconExpandSVG;
-                        btn.title = 'Pantalla Completa';
-                        btn.style.width = '30px';
-                        btn.style.height = '30px';
-                        btn.style.display = 'flex';
-                        btn.style.alignItems = 'center';
-                        btn.style.justifyContent = 'center';
-                        btn.style.background = '#ffffff';
-                        btn.style.cursor = 'pointer';
-                        btn.style.border = 'none';
-                        
-                        btn.onclick = () => {{
-                            const target = document.documentElement;
-                            if (!document.fullscreenElement && !document.webkitFullscreenElement) {{
-                                if (target.requestFullscreen) {{
-                                    target.requestFullscreen().catch(err => {{}});
-                                }} else if (target.webkitRequestFullscreen) {{
-                                    target.webkitRequestFullscreen();
-                                }}
-                            }} else {{
-                                if (document.exitFullscreen) {{
-                                    document.exitFullscreen();
-                                }} else if (document.webkitExitFullscreen) {{
-                                    document.webkitExitFullscreen();
-                                }}
-                            }}
-                        }};
-                        
-                        const updateBtn = () => {{
-                            const isFull = !!(document.fullscreenElement || document.webkitFullscreenElement);
-                            btn.innerHTML = isFull ? iconCompressSVG : iconExpandSVG;
-                            btn.title = isFull ? 'Salir de Pantalla Completa (Esc)' : 'Pantalla Completa';
-                            setTimeout(() => {{ mapInstance.resize(); }}, 150);
-                        }};
-
-                        document.addEventListener('fullscreenchange', updateBtn);
-                        document.addEventListener('webkitfullscreenchange', updateBtn);
-                        
-                        this._container.appendChild(btn);
-                        return this._container;
-                    }}
-                    onRemove() {{
-                        this._container.parentNode.removeChild(this._container);
-                        this._map = undefined;
-                    }}
-                }}
+                {MAPLIBRE_FULLSCREEN_CTRL_JS}
                 map.addControl(new FullscreenCustomControl(), 'top-right');
                 map.addControl(new maplibregl.NavigationControl(), 'top-right');
                 map.addControl(new maplibregl.ScaleControl({{ maxWidth: 100, unit: 'metric' }}), 'bottom-right');
@@ -8575,18 +6876,21 @@ with tab_cobertura:
                         }}
                     }});
 
+                    const _enModoDibujoCob = () => (typeof modoBufferActivo !== 'undefined' && modoBufferActivo) || (typeof draw !== 'undefined' && draw && typeof draw.getMode === 'function' && draw.getMode() !== 'simple_select');
+
                     // Click en Pozos
                     map.on('click', 'pozos-circle', (e) => {{
+                        if (_enModoDibujoCob()) return;
                         const p = e.features[0].properties;
                         new maplibregl.Popup({{ className: 'gis-badge-popup' }})
                             .setLngLat(e.lngLat)
                             .setHTML(`
                                 <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1px solid #e2e8f0; padding-bottom:2px;">
-                                    📍 Pozo: ${{p.Pozo}}
+                                    📍 Pozo: ${{escH(p.Pozo)}}
                                 </div>
                                 <div style="font-size:11px; color:#334155;">
-                                    <b>Coordenadas:</b> ${{p.Lat}}° N, ${{p.Lon}}° W<br>
-                                    <b>Radio Representatividad:</b> ${{p.Radio_km}} km<br>
+                                    <b>Coordenadas:</b> ${{escH(p.Lat)}}° N, ${{escH(p.Lon)}}° W<br>
+                                    <b>Radio Representatividad:</b> ${{escH(p.Radio_km)}} km<br>
                                     <span style="color:#166534; font-weight:600; font-size:10.5px;">🟢 Monitoreo Piezométrico Activo</span>
                                 </div>
                             `)
@@ -8595,18 +6899,19 @@ with tab_cobertura:
 
                     // Click en Propuestas
                     map.on('click', 'propuestas-circle', (e) => {{
+                        if (_enModoDibujoCob()) return;
                         const p = e.features[0].properties;
                         new maplibregl.Popup({{ className: 'gis-badge-popup' }})
                             .setLngLat(e.lngLat)
                             .setHTML(`
                                 <div style="font-weight:700; color:#B45309; font-size:12px; margin-bottom:4px; border-bottom:1px solid #fef3c7; padding-bottom:2px;">
-                                    🎯 Propuesta de Nuevo Pozo: ${{p.ID}}
+                                    🎯 Propuesta de Nuevo Pozo: ${{escH(p.ID)}}
                                 </div>
                                 <div style="font-size:11px; color:#334155;">
                                     <b>Coordenadas Sugeridas:</b> ${{e.lngLat.lat.toFixed(5)}}° N, ${{e.lngLat.lng.toFixed(5)}}° W<br>
-                                    <b>Superficie de Vacío Contiguo:</b> ${{p.Area_Vacio_km2}} km²<br>
-                                    <b>Distancia a Pozo Existente:</b> ${{p.Dist_Pozo_km}} km<br>
-                                    <div style="margin-top:4px;"><b>Prioridad:</b> <span style="font-weight:700; color:#B45309;">${{p.Prioridad}}</span></div>
+                                    <b>Superficie de Vacío Contiguo:</b> ${{escH(p.Area_Vacio_km2)}} km²<br>
+                                    <b>Distancia a Pozo Existente:</b> ${{escH(p.Dist_Pozo_km)}} km<br>
+                                    <div style="margin-top:4px;"><b>Prioridad:</b> <span style="font-weight:700; color:#B45309;">${{escH(p.Prioridad)}}</span></div>
                                 </div>
                             `)
                             .addTo(map);
@@ -8614,6 +6919,7 @@ with tab_cobertura:
 
                     // Click en Zona Ciega
                     map.on('click', 'ciega-fill', (e) => {{
+                        if (_enModoDibujoCob()) return;
                         if (map.getLayer('geo-fill') && map.getLayoutProperty('geo-fill', 'visibility') === 'visible') {{
                             return; // Permite que geo-fill procese el clic litológico
                         }}
@@ -8624,7 +6930,7 @@ with tab_cobertura:
                                     🔴 Zona Ciega de Monitoreo
                                 </div>
                                 <div style="font-size:11px; color:#475569;">
-                                    Área desprovista de medición piezométrica directa para el radio de ${{radio_km}} km.<br>
+                                    Área desprovista de medición piezométrica directa para el radio de {radio_km:.1f} km.<br>
                                     <span style="color:#991B1B; font-weight:600; font-size:10.5px;">⚠️ Alta incertidumbre en interpolación geohidrológica.</span>
                                 </div>
                             `)
@@ -8633,7 +6939,7 @@ with tab_cobertura:
 
                     // Click en Geología SGM
                     map.on('click', 'geo-fill', (e) => {{
-                        if (typeof modoDibujoActivo !== 'undefined' && modoDibujoActivo) return;
+                        if (_enModoDibujoCob()) return;
                         const puntosClickeados = map.queryRenderedFeatures(e.point, {{
                             layers: ['pozos-circle', 'propuestas-circle', 'add-layer-manual', 'add-layer-csv', 'repda-layer', 'repda-nacional-layer'].filter(id => map.getLayer(id))
                         }});
@@ -8674,28 +6980,28 @@ with tab_cobertura:
                             <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:200px;">
                                 <div style="display:flex; align-items:center; justify-content:space-between; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
                                     <div style="display:flex; align-items:center; gap:6px;">
-                                        <span style="width:13px; height:13px; background:${{colorHex}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
-                                        <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{formacion}}</h4>
+                                        <span style="width:13px; height:13px; background:${{escH(colorHex)}}; border-radius:3px; border:1px solid #475569; display:inline-block;"></span>
+                                        <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escH(formacion)}}</h4>
                                     </div>
-                                    <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{claveSgm}}</span>
+                                    <span style="background:#F1F5F9; border:1px solid #CBD5E1; color:#334155; font-size:9.5px; font-weight:700; padding:1px 4px; border-radius:3px;">${{escH(claveSgm)}}</span>
                                 </div>
-                                <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{litologia}}</span><br>
-                                <b>Tipo de Roca:</b> ${{roca}}<br>
-                                <b>Edad Geológica:</b> ${{edadGeo}}<br>
+                                <b>Litología:</b> <span style="color:#0f172a; font-weight:600;">${{escH(litologia)}}</span><br>
+                                <b>Tipo de Roca:</b> ${{escH(roca)}}<br>
+                                <b>Edad Geológica:</b> ${{escH(edadGeo)}}<br>
                                 ${{condCob}}
                                 <span style="color:#64748B; font-size:10px;">Coords: ${{e.lngLat.lat.toFixed(4)}}°, ${{e.lngLat.lng.toFixed(4)}}°</span>
                             </div>
                         `;
                         new maplibregl.Popup({{ className: 'gis-badge-popup' }}).setLngLat(e.lngLat).setHTML(html).addTo(map);
                     }});
-                    map.on('mouseenter', 'geo-fill', () => {{ if (typeof modoDibujoActivo !== 'undefined' && !modoDibujoActivo) map.getCanvas().style.cursor = 'pointer'; }});
-                    map.on('mouseleave', 'geo-fill', () => {{ if (typeof modoDibujoActivo !== 'undefined' && !modoDibujoActivo) map.getCanvas().style.cursor = ''; }});
+                    map.on('mouseenter', 'geo-fill', () => {{ if (!_enModoDibujoCob()) map.getCanvas().style.cursor = 'pointer'; }});
+                    map.on('mouseleave', 'geo-fill', () => {{ if (!_enModoDibujoCob()) map.getCanvas().style.cursor = ''; }});
 
                     // 6. Puntos de Referencia Adicionales (Manuales y CSV)
                     map.addSource('add-src', {{ type: 'geojson', data: geoAdd }});
                     map.addLayer({{
                         id: 'add-layer-manual', type: 'circle', source: 'add-src',
-                        filter: ['!=', ['get', 'tipo'], 'csv'],
+                        filter: ['!=', ['get', 'fuente'], 'csv'],
                         paint: {{
                             'circle-radius': 6.5,
                             'circle-color': '#d35400',
@@ -8705,7 +7011,7 @@ with tab_cobertura:
                     }});
                     map.addLayer({{
                         id: 'add-layer-csv', type: 'circle', source: 'add-src',
-                        filter: ['==', ['get', 'tipo'], 'csv'],
+                        filter: ['==', ['get', 'fuente'], 'csv'],
                         paint: {{
                             'circle-radius': 6,
                             'circle-color': '#2980b9',
@@ -8717,15 +7023,16 @@ with tab_cobertura:
                     // Click en Puntos Adicionales
                     ['add-layer-manual', 'add-layer-csv'].forEach(lyr => {{
                         map.on('click', lyr, (e) => {{
+                            if (_enModoDibujoCob()) return;
                             const p = e.features[0].properties;
                             new maplibregl.Popup({{ className: 'gis-badge-popup' }})
                                 .setLngLat(e.lngLat)
                                 .setHTML(`
                                     <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1px solid #e2e8f0; padding-bottom:2px;">
-                                        📌 ${{p.nombre || 'Punto Adicional'}}
+                                        📌 ${{escH(p.nombre || 'Punto Adicional')}}
                                     </div>
                                     <div style="font-size:11px; color:#334155;">
-                                        <b>Tipo / Fuente:</b> ${{p.tipo || '--'}}<br>
+                                        <b>Tipo / Fuente:</b> ${{escH(p.tipo || '--')}}<br>
                                         <b>Coordenadas:</b> ${{e.lngLat.lat.toFixed(5)}}° N, ${{e.lngLat.lng.toFixed(5)}}° W
                                     </div>
                                 `)
@@ -8758,6 +7065,7 @@ with tab_cobertura:
 
                     // Click en REPDA con Diagnóstico Territorial Turf.js
                     map.on('click', 'repda-layer', (e) => {{
+                        if (_enModoDibujoCob()) return;
                         const p = e.features[0].properties;
                         const c = e.lngLat;
                         const ptGeo = [c.lng, c.lat];
@@ -8798,14 +7106,14 @@ with tab_cobertura:
                                 <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; min-width:220px; line-height:1.45;">
                                     <div style="font-weight:700; color:#691C32; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #691C32; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                         <span>🏢 Concesión REPDA</span>
-                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{p.folio || '--'}}</span>
+                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{escH(p.folio || '--')}}</span>
                                     </div>
-                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{p.titular || '--'}}</span></div>
-                                    ${{p.expediente ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{p.expediente}}</div>` : ''}}
-                                    ${{p.fecha ? `<div style="margin-bottom:2px;"><b>Fecha Registro:</b> ${{p.fecha}}</div>` : ''}}
-                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:${{p.color || '#3b82f6'}}22; color:${{p.color || '#1d4ed8'}}; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid ${{p.color || '#3b82f6'}}55;">${{p.uso || '--'}}</span></div>
+                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{escH(p.titular || '--')}}</span></div>
+                                    ${{p.expediente ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{escH(p.expediente)}}</div>` : ''}}
+                                    ${{p.fecha ? `<div style="margin-bottom:2px;"><b>Fecha Registro:</b> ${{escH(p.fecha)}}</div>` : ''}}
+                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:${{escH(p.color || '#3b82f6')}}22; color:${{escH(p.color || '#1d4ed8')}}; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid ${{escH(p.color || '#3b82f6')}}55;">${{escH(p.uso || '--')}}</span></div>
                                     <div style="margin-bottom:2px;"><b>Volumen Anual:</b> <b>${{volFmt}}</b> m³/año (${{volHm3}} hm³/año)</div>
-                                    ${{p.profundidad_m > 0 ? `<div style="margin-bottom:2px;"><b>Profundidad:</b> ${{p.profundidad_m}} m</div>` : ''}}
+                                    ${{Number(p.profundidad_m) > 0 ? `<div style="margin-bottom:2px;"><b>Profundidad:</b> ${{Number(p.profundidad_m)}} m</div>` : ''}}
                                     <div style="margin-top:5px; padding-top:4px; border-top:1px dashed #cbd5e1; font-size:11px;">
                                         <b>Diagnóstico Territorial:</b><br>${{condCob}}
                                     </div>
@@ -8818,14 +7126,7 @@ with tab_cobertura:
                     }});
 
                     // 8. REPDA Nacional Completo (Vector Tiles PMTiles)
-                    let pmtilesUrlTab3 = '{url_pmtiles_srv}';
-                    if (!pmtilesUrlTab3.startsWith('http://') && !pmtilesUrlTab3.startsWith('https://')) {{
-                        let baseOrigin = (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '';
-                        if (!baseOrigin && document.referrer) {{
-                            try {{ baseOrigin = new URL(document.referrer).origin; }} catch (err) {{}}
-                        }}
-                        pmtilesUrlTab3 = (baseOrigin || '') + pmtilesUrlTab3;
-                    }}
+                    let pmtilesUrlTab3 = resolvePmtilesUrl({dumps_seguro(url_pmtiles_srv)});
                     map.addSource('repda-nacional-src', {{
                         type: 'vector',
                         url: 'pmtiles://' + pmtilesUrlTab3,
@@ -8875,6 +7176,7 @@ with tab_cobertura:
 
                     // Click en pozo REPDA Nacional
                     map.on('click', 'repda-nacional-layer', (e) => {{
+                        if (_enModoDibujoCob()) return;
                         const p = e.features[0].properties;
                         const volM3 = p.v ? Number(p.v).toLocaleString('es-MX') : '--';
                         const volHm3 = p.v ? (Number(p.v) / 1e6).toFixed(3) : '--';
@@ -8886,11 +7188,11 @@ with tab_cobertura:
                                 <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; min-width:220px; line-height:1.45;">
                                     <div style="font-weight:700; color:#166534; font-size:12px; margin-bottom:4px; border-bottom:1.5px solid #166534; padding-bottom:3px; display:flex; justify-content:space-between; align-items:center;">
                                         <span>🇲🇽 Concesión REPDA Nacional</span>
-                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{p.f || '--'}}</span>
+                                        <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:1px 5px; border-radius:4px;">${{escH(p.f || '--')}}</span>
                                     </div>
-                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{p.t || '--'}}</span></div>
-                                    ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{p.e}}</div>` : ''}}
-                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{p.u || '--'}}</span></div>
+                                    <div style="margin-bottom:3px;"><b>Titular:</b> <span style="color:#0f172a; font-weight:600;">${{escH(p.t || '--')}}</span></div>
+                                    ${{p.e ? `<div style="margin-bottom:2px;"><b>Expediente:</b> ${{escH(p.e)}}</div>` : ''}}
+                                    <div style="margin-bottom:2px;"><b>Uso:</b> <span style="background:#f0fdf4; color:#166534; font-weight:700; padding:1px 5px; border-radius:3px; border:1px solid #bbf7d0;">${{escH(p.u || '--')}}</span></div>
                                     <div style="margin-bottom:2px;"><b>Volumen Anual:</b> <b>${{volM3}}</b> m³/año (${{volHm3}} hm³/año)</div>
                                     <div style="font-size:9.5px; color:#64748b; margin-top:4px;">Coordenadas: ${{latFmt}}° N, ${{lonFmt}}° W</div>
                                 </div>
@@ -8900,8 +7202,8 @@ with tab_cobertura:
 
                     // Eventos de Cursor para capas interactivas
                     ['pozos-circle', 'propuestas-circle', 'repda-layer', 'repda-nacional-layer', 'add-layer-manual', 'add-layer-csv'].forEach(lyr => {{
-                        map.on('mouseenter', lyr, () => {{ map.getCanvas().style.cursor = 'pointer'; }});
-                        map.on('mouseleave', lyr, () => {{ map.getCanvas().style.cursor = ''; }});
+                        map.on('mouseenter', lyr, () => {{ if (!_enModoDibujoCob()) map.getCanvas().style.cursor = 'pointer'; }});
+                        map.on('mouseleave', lyr, () => {{ if (!_enModoDibujoCob()) map.getCanvas().style.cursor = ''; }});
                     }});
                 }});
 
@@ -8911,11 +7213,7 @@ with tab_cobertura:
                 }});
 
                 // Gestión de Mapas Base (idéntica a Dinámica de Flujo y Evolución)
-                const basemapsCob = [
-                    'base-light-layer', 'base-sat-layer', 'base-topo-layer',
-                    'base-osm-layer', 'base-street-layer', 'base-terrain-layer',
-                    'base-ocean-layer', 'base-dark-layer', 'base-google-layer'
-                ];
+                const basemapsCob = {MAPLIBRE_9_BASEMAPS_IDS_JS};
                 function cambiarMapaBase(selected) {{
                     basemapsCob.forEach(id => {{
                         if (map.getLayer(id)) {{
@@ -9289,8 +7587,10 @@ with tab_cobertura:
                     }}
 
                     if (props.esCirculo || props.radioM) {{
-                        const radioM = props.radioM || 2500;
-                        const areaHa = props.areaHa || (turf.area(feat) / 10000).toFixed(2);
+                        const radioMRaw = Number(props.radioM);
+                        const radioM = (Number.isFinite(radioMRaw) && radioMRaw > 0) ? radioMRaw : 2500;
+                        const areaHaRaw = Number(props.areaHa);
+                        const areaHa = Number.isFinite(areaHaRaw) ? areaHaRaw.toFixed(2) : (turf.area(feat) / 10000).toFixed(2);
                         const radioTxt = radioM >= 1000 ? `${{(radioM / 1000).toFixed(2)}} km` : `${{radioM}} m`;
                         const areaKm2 = (turf.area(feat) / 1e6).toFixed(2);
                         return {{
@@ -9394,7 +7694,7 @@ with tab_cobertura:
         </body>
         </html>
         """
-        components.html(html_maplibre_cob, height=680)
+        renderizar_html_iframe(html_maplibre_cob, height=680)
 
         st.markdown("<div style='margin-top: 14px;'></div>", unsafe_allow_html=True)
         col_diag1, col_diag2 = st.columns([1.35, 1.65], gap="large")
@@ -9404,7 +7704,7 @@ with tab_cobertura:
             if not res['df_propuestas'].empty:
                 df_mostrar_prop = res['df_propuestas'].copy()
                 df_mostrar_prop.columns = ['ID', 'Longitud (°W)', 'Latitud (°N)', 'Vacío (km²)', 'Dist. Pozo (km)', 'Prioridad']
-                st.dataframe(df_mostrar_prop, use_container_width=True, hide_index=True, height=270)
+                st.dataframe(df_mostrar_prop, width="stretch", hide_index=True, height=270)
             else:
                 st.success("🎉 No se identificaron vacíos que superen el umbral crítico seleccionado. La red cuenta con una cobertura homogénea para este radio.")
 
@@ -9431,7 +7731,7 @@ with tab_cobertura:
                     "Cumplimiento Actual": "✅ Conforme" if res['km2_por_pozo'] <= 250 else "❌ Deficiente"
                 }
             ])
-            st.dataframe(df_omm, use_container_width=True, hide_index=True, height=140)
+            st.dataframe(df_omm, width="stretch", hide_index=True, height=140)
 
             st.markdown(f"""
                 <div style="background-color:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:10px 14px; font-size:11.5px; color:#334155; line-height:1.5;">
@@ -9444,71 +7744,101 @@ with tab_cobertura:
 
         st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
         with st.container(border=True):
-            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y DIAGNÓSTICO (CERO-RERUN)</p>", unsafe_allow_html=True)
+            st.markdown("<p style='font-weight:700; color:#691C32; margin-bottom:8px; font-size:13px;'>💾 EXPORTACIÓN DE RESULTADOS SIG Y DIAGNÓSTICO (BAJO DEMANDA)</p>", unsafe_allow_html=True)
             c_d1, c_d2, c_d3, c_d4, c_d5 = st.columns(5)
 
             if shp_ciegas_zip:
-                btn_shp_ciegas = generar_enlace_descarga(
-                    shp_ciegas_zip, f"zonas_ciegas_{clave_actual}_{radio_km:.1f}km.zip",
-                    "application/zip", "📦 Shapefile Zonas Ciegas (.zip)"
+                c_d1.download_button(
+                    label="📦 Shapefile Zonas Ciegas (.zip)",
+                    data=shp_ciegas_zip,
+                    file_name=f"zonas_ciegas_{clave_actual}_{radio_km:.1f}km.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_shp_cie_{clave_actual}",
                 )
-                c_d1.markdown(btn_shp_ciegas, unsafe_allow_html=True)
             else:
-                btn_json_ciegas = generar_enlace_descarga(
-                    geojson_ciega_str.encode('utf-8'), f"zonas_ciegas_{clave_actual}_{radio_km:.1f}km.geojson",
-                    "application/geo+json", "📄 GeoJSON Zonas Ciegas"
+                c_d1.download_button(
+                    label="📄 GeoJSON Zonas Ciegas",
+                    data=lambda _s=geojson_ciega_str: _s.encode('utf-8'),
+                    file_name=f"zonas_ciegas_{clave_actual}_{radio_km:.1f}km.geojson",
+                    mime="application/geo+json",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_json_cie_{clave_actual}",
                 )
-                c_d1.markdown(btn_json_ciegas, unsafe_allow_html=True)
 
             if shp_cubierta_zip:
-                btn_shp_cubierta = generar_enlace_descarga(
-                    shp_cubierta_zip, f"cobertura_buffers_{clave_actual}_{radio_km:.1f}km.zip",
-                    "application/zip", "📦 Shapefile Cobertura (.zip)"
+                c_d2.download_button(
+                    label="📦 Shapefile Cobertura (.zip)",
+                    data=shp_cubierta_zip,
+                    file_name=f"cobertura_buffers_{clave_actual}_{radio_km:.1f}km.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_shp_cub_{clave_actual}",
                 )
-                c_d2.markdown(btn_shp_cubierta, unsafe_allow_html=True)
             else:
-                btn_json_cubierta = generar_enlace_descarga(
-                    geojson_cubierta_str.encode('utf-8'), f"cobertura_buffers_{clave_actual}_{radio_km:.1f}km.geojson",
-                    "application/geo+json", "📄 GeoJSON Cobertura"
+                c_d2.download_button(
+                    label="📄 GeoJSON Cobertura",
+                    data=lambda _s=geojson_cubierta_str: _s.encode('utf-8'),
+                    file_name=f"cobertura_buffers_{clave_actual}_{radio_km:.1f}km.geojson",
+                    mime="application/geo+json",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_json_cub_{clave_actual}",
                 )
-                c_d2.markdown(btn_json_cubierta, unsafe_allow_html=True)
 
             if shp_propuestas_zip:
-                btn_shp_prop = generar_enlace_descarga(
-                    shp_propuestas_zip, f"propuesta_pozos_{clave_actual}.zip",
-                    "application/zip", "🎯 Shapefile Nuevos Pozos (.zip)"
+                c_d3.download_button(
+                    label="🎯 Shapefile Nuevos Pozos (.zip)",
+                    data=shp_propuestas_zip,
+                    file_name=f"propuesta_pozos_{clave_actual}.zip",
+                    mime="application/zip",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_shp_prop_{clave_actual}",
                 )
-                c_d3.markdown(btn_shp_prop, unsafe_allow_html=True)
             else:
-                btn_json_prop = generar_enlace_descarga(
-                    geojson_propuestas_str.encode('utf-8'), f"propuesta_pozos_{clave_actual}.geojson",
-                    "application/geo+json", "🎯 GeoJSON Nuevos Pozos"
+                c_d3.download_button(
+                    label="🎯 GeoJSON Nuevos Pozos",
+                    data=lambda _s=geojson_propuestas_str: _s.encode('utf-8'),
+                    file_name=f"propuesta_pozos_{clave_actual}.geojson",
+                    mime="application/geo+json",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_json_prop_{clave_actual}",
                 )
-                c_d3.markdown(btn_json_prop, unsafe_allow_html=True)
 
             if not res['df_propuestas'].empty:
-                csv_prop = res['df_propuestas'].to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-                btn_csv = generar_enlace_descarga(
-                    csv_prop, f"propuesta_pozos_{clave_actual}.csv",
-                    "text/csv", "📊 CSV Inventario de Vacíos"
+                c_d4.download_button(
+                    label="📊 CSV Inventario de Vacíos",
+                    data=lambda _df_p=res['df_propuestas']: _sanear_df_csv(_df_p).to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig'),
+                    file_name=f"propuesta_pozos_{clave_actual}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    on_click="ignore",
+                    key=f"dl_tab3_csv_prop_{clave_actual}",
                 )
-                c_d4.markdown(btn_csv, unsafe_allow_html=True)
             else:
                 c_d4.info("Sin vacíos para exportar")
 
-            kmz_cob_bytes = generar_kmz_cobertura(
-                clave_actual, nombre_actual, radio_km,
-                geojson_ciega_str, geojson_cubierta_str,
-                df_unicos, res.get('df_propuestas'), delim_geom=geom_activa,
-                res_metricas=res,
-                geojson_geo=geojson_geo_cob_str,
-                geojson_repda=geojson_repda_tab3_str if tiene_repda_tab3 else None
+            c_d5.download_button(
+                label="🌐 Paquete KMZ (Google Earth)",
+                data=lambda _clv=clave_actual, _nom=nombre_actual, _rk=radio_km, _gc=geojson_ciega_str, _gcb=geojson_cubierta_str, _dfu=df_unicos, _dfp=res.get('df_propuestas'), _ga=geom_activa, _res=res, _gg=geojson_geo_cob_str, _gr=(geojson_repda_tab3_str if tiene_repda_tab3 else None): generar_kmz_cobertura(
+                    _clv, _nom, _rk,
+                    _gc, _gcb,
+                    _dfu, _dfp, delim_geom=_ga,
+                    res_metricas=_res,
+                    geojson_geo=_gg,
+                    geojson_repda=_gr
+                ),
+                file_name=f"cobertura_zonas_ciegas_{clave_actual}_{radio_km:.1f}km.kmz",
+                mime="application/vnd.google-earth.kmz",
+                width="stretch",
+                on_click="ignore",
+                key=f"dl_tab3_kmz_{clave_actual}",
             )
-            btn_kmz_cob = generar_enlace_descarga(
-                kmz_cob_bytes, f"cobertura_zonas_ciegas_{clave_actual}_{radio_km:.1f}km.kmz",
-                "application/vnd.google-earth.kmz", "🌐 Paquete KMZ (Google Earth)"
-            )
-            c_d5.markdown(btn_kmz_cob, unsafe_allow_html=True)
 
     renderizar_pestaña_cobertura()
 
@@ -9572,7 +7902,7 @@ with tab_hidrograma:
             layout_yaxis = dict(autorange="reversed") if col_y_hidro == 'Profundidad_NE' else dict(title="Carga Hidráulica (msnm)")
             titulo_hidro = f"Evolución Piezométrica ({var_hidro}) - Pozo: {pozo_sel}"
             fig.update_layout(title=titulo_hidro, yaxis=layout_yaxis, xaxis=dict(title="Año"), height=500, margin=dict(t=60, b=40), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
         else:
             st.warning("No hay suficientes datos históricos para este pozo.")
     renderizar_pestaña_hidrograma()
@@ -9615,7 +7945,7 @@ with tab_alertas:
                 if "Precaución" in str(val): return "color: #b38e5d; font-weight: bold; background-color: #fcf5eb;"
                 if "Estable" in str(val): return "color: #285c4d; font-weight: bold; background-color: #e8f0ec;"
                 return ""
-            st.dataframe(df_alertas.style.map(color_estatus, subset=['Estatus de Estrés']).format({"Tasa (m/año)": "{:.2f}", "Prof. Actual (m)": "{:.2f}", "Prof. Proyectada 2035 (m)": "{:.2f}", "Caída Estimada (m)": "{:.2f}"}), use_container_width=True, hide_index=True)
+            st.dataframe(df_alertas.style.map(color_estatus, subset=['Estatus de Estrés']).format({"Tasa (m/año)": "{:.2f}", "Prof. Actual (m)": "{:.2f}", "Prof. Proyectada 2035 (m)": "{:.2f}", "Caída Estimada (m)": "{:.2f}"}), width="stretch", hide_index=True)
             
             pozos_criticos = len(df_alertas[df_alertas["Estatus de Estrés"] == "🚨 Crítico"])
             if pozos_criticos > 0:
@@ -9629,7 +7959,7 @@ with tab_alertas:
                 fig_bar = px.bar(df_alertas, x="ID Pozo", y="Tasa (m/año)", color="Estatus de Estrés", color_discrete_map={"🚨 Crítico": "#9f2241", "⚠️ Precaución": "#b38e5d", "✅ Estable / Sano": "#285c4d"})
                 fig_bar.add_hline(y=0.5, line_dash="dot", annotation_text="Límite Crítico (0.5 m/año)", line_color="#9f2241")
                 fig_bar.update_layout(height=450, showlegend=False)
-                st.plotly_chart(fig_bar, use_container_width=True)
+                st.plotly_chart(fig_bar, width="stretch")
             with col_g2:
                 st.write("**2. Proyección y Cálculo**")
                 pozo_demo = st.selectbox("Selecciona un pozo:", df_alertas["ID Pozo"].tolist())
@@ -9655,7 +7985,7 @@ with tab_alertas:
                     fig_demo.add_annotation(x=2035, y=(y[-1] + prof_proy_2035)/2, ax=2035, ay=y[-1], text=f"<b>Recuperación:<br>{y[-1] - prof_proy_2035:.1f} m</b>", showarrow=True, arrowhead=2)
                     
                 fig_demo.update_layout(yaxis=dict(autorange="reversed"), height=450)
-                st.plotly_chart(fig_demo, use_container_width=True)
+                st.plotly_chart(fig_demo, width="stretch")
         else:
             st.info("ℹ️ No se identificaron pozos de monitoreo con al menos 3 años de registros históricos para generar proyecciones estadísticas al año 2035 en este acuífero.")
     renderizar_pestaña_alertas()

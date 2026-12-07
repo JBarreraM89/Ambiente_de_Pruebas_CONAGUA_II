@@ -13,7 +13,13 @@ import hashlib
 import math
 
 # --- IMPORTACIONES DEL CORE (FASE 1 y 2) ---
-from utils.styles import inyectar_css_oficial, banner_institucional, inyectar_css_navegacion
+from utils.styles import inyectar_css_oficial, banner_institucional
+from core.balance_nom011 import (
+    calcular_flujo_vectorizado as _calcular_flujo_core,
+    calcular_etr_vectorizado,
+    calcular_dvs_vectorizado,
+    calcular_componentes_nom011,
+)
 from core.drive_api import listar_balances_json, descargar_balance_json_por_id, guardar_balance_drive, ErrorDrive
 from core.generador_excel import generar_excel_matriz
 from core.data_loader import cargar_catalogo, cargar_excel, normalizar_clave, normalizar_serie_clave
@@ -184,7 +190,7 @@ if archivos_nube:
 
     with col_btn1:
         st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-        if st.button("✅ Cargar datos", type="primary", use_container_width=True):
+        if st.button("✅ Cargar datos", type="primary", width="stretch"):
             with st.spinner(f"Descargando {archivo_seleccionado_nombre}..."):
                 id_seleccionado = opciones_archivos[archivo_seleccionado_nombre]
                 datos_nube = descargar_balance_json_por_id(id_seleccionado)
@@ -202,8 +208,11 @@ if archivos_nube:
 
                     resultados_nube = datos_nube.get("resultados", {})
                     st.session_state["historico_resultados"] = resultados_nube
-                    if "VEAS" in resultados_nube:
-                        st.session_state["veas_historico"] = float(resultados_nube["VEAS"])
+                    if "VEAS" in resultados_nube and resultados_nube["VEAS"] is not None:
+                        try:
+                            st.session_state["veas_historico"] = float(resultados_nube["VEAS"])
+                        except (TypeError, ValueError):
+                            st.session_state["veas_historico"] = None
                     else:
                         st.session_state["veas_historico"] = None
 
@@ -216,7 +225,7 @@ if archivos_nube:
 
     with col_btn2:
         st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
-        if st.button("🌟 empezar captura nueva", type="primary", use_container_width=True):
+        if st.button("🌟 empezar captura nueva", type="primary", width="stretch"):
             st.session_state["datos_drive_cargados"] = "LIMPIO"
             st.session_state["modo_historico"] = False
             st.session_state["veas_historico"] = None
@@ -276,8 +285,9 @@ if isinstance(decision, dict):
         safe_val(dnc.get("p_dm"))
     ]
 
+    anio_actual_hoy = datetime.date.today().year
     fuente_b_init = conf.get("fuente_b", "CENSO")
-    anio_b_init = int(safe_val(conf.get("anio_b", 2026), 2026))
+    anio_b_init = int(safe_val(conf.get("anio_b", anio_actual_hoy), anio_actual_hoy))
 
     st.session_state[f"rr_field_{clave_actual}"] = rr_init
     st.session_state[f"etr_pme_{clave_actual}"] = pme_init
@@ -313,9 +323,9 @@ if isinstance(decision, dict):
 
 elif decision == "LIMPIO":
     llaves_editores = [
-        f"editor_eh_{clave_actual}", f"editor_usos_{clave_actual}",
-        f"editor_sh_{clave_actual}", f"editor_etr_{clave_actual}",
-        f"editor_dvs_{clave_actual}", f"editor_eas_{clave_actual}",
+        f"editor_reactivo_eh_{clave_actual}", f"editor_reactivo_usos_{clave_actual}",
+        f"editor_reactivo_sh_{clave_actual}", f"editor_reactivo_etr_{clave_actual}",
+        f"editor_reactivo_dvs_{clave_actual}", f"editor_reactivo_eas_{clave_actual}",
     ]
     for k in llaves_editores:
         st.session_state.pop(k, None)
@@ -325,7 +335,7 @@ elif decision == "LIMPIO":
         "eh_acumulado", "eas_acumulado", "sh_acumulado", "etr_acumulado", "dvs_anualizado",
         "calculado_df_eh", "calculado_df_eas", "calculado_df_sh", "calculado_df_etr", "calculado_df_dvs",
         "mensaje_table_eh", "mensaje_table_eas", "mensaje_table_sh", "mensaje_etr", "mensaje_dvs",
-        "auto_calc"
+        "auto_calc", "historico_resultados", "bytes_excel_balance", "firma_excel_balance"
     ]
     for clave in claves_resultados:
         st.session_state.pop(clave, None)
@@ -340,7 +350,7 @@ elif decision == "LIMPIO":
     rr_init, pme_init, a_base_init, a_tope_init = init_vals["rr"], init_vals["pme"], init_vals["base"], init_vals["tope"]
     ssb_init, dfb_init, dm_init, p_ri_init, p_dnc_init = init_vals["ssb"], init_vals["dfb"], init_vals["dm"], init_vals["p_ri"], init_vals["p_dnc"]
     fuente_b_init = "CENSO"
-    anio_b_init = 2026
+    anio_b_init = datetime.date.today().year
 
     st.session_state[f"rr_field_{clave_actual}"] = rr_init
     st.session_state[f"etr_pme_{clave_actual}"] = pme_init
@@ -373,7 +383,7 @@ else:
     rr_init, pme_init, a_base_init, a_tope_init = init_vals["rr"], init_vals["pme"], init_vals["base"], init_vals["tope"]
     ssb_init, dfb_init, dm_init, p_ri_init, p_dnc_init = init_vals["ssb"], init_vals["dfb"], init_vals["dm"], init_vals["p_ri"], init_vals["p_dnc"]
     fuente_b_init = "CENSO"
-    anio_b_init = 2026
+    anio_b_init = datetime.date.today().year
 
 # ==========================================
 # Inicialización de variables globales para evitar NameError
@@ -404,103 +414,10 @@ hist_res = st.session_state.get("historico_resultados", {})
 veas_oficial = None
 
 # ==========================================
-# Función de cálculo vectorizado para tablas de flujo
+# Adaptador de flujo Darcy desde core.balance_nom011
 # ==========================================
 def calcular_flujo_vectorizado(df_in, modo_historico=False):
-    df = df_in.copy()
-    cols_editables = ['Longitud B [m]', 'Ancho a [m]', 'h2-h1 [m]', 'Transmisividad T [m²/s]']
-    for col in cols_editables:
-        if col not in df.columns:
-            df[col] = np.nan
-        else:
-            df[col] = pd.to_numeric(df[col], errors='coerce')
-    filas_completas = df[cols_editables].notna().all(axis=1)
-    df['Gradiente i'] = np.nan
-    df['Caudal Q [m³/s]'] = np.nan
-    df['Volumen [hm³/año]'] = np.nan
-    if filas_completas.any():
-        ancho = df.loc[filas_completas, 'Ancho a [m]']
-        h2_h1 = df.loc[filas_completas, 'h2-h1 [m]']
-        trans = df.loc[filas_completas, 'Transmisividad T [m²/s]']
-        longB = df.loc[filas_completas, 'Longitud B [m]']
-        gradiente = np.where(ancho > 0, h2_h1 / ancho, 0.0)
-        caudal = trans * gradiente * longB
-        df.loc[filas_completas, 'Gradiente i'] = gradiente
-        df.loc[filas_completas, 'Caudal Q [m³/s]'] = caudal
-        df.loc[filas_completas, 'Volumen [hm³/año]'] = caudal * 31.536
-    return df
-
-# ==========================================
-# Funciones de cálculo vectorizado para ETR y ΔV(S)
-# ==========================================
-def calcular_etr_vectorizado(df_in, pme):
-    """Calcula la evapotranspiración real (ETR) por zona considerando la profundidad de extinción."""
-    df = df_in.copy()
-    cols_numericas = ['Límite Sup [m]', 'Área [km²]', 'Lámina ETR [m]']
-    for c in cols_numericas:
-        if c not in df.columns:
-            df[c] = np.nan
-        else:
-            df[c] = pd.to_numeric(df[c], errors='coerce')
-    
-    if 'Límite Inf [m]' in df.columns:
-        df['Límite Inf [m]'] = pd.to_numeric(df['Límite Inf [m]'], errors='coerce')
-    else:
-        df['Límite Inf [m]'] = np.nan
-
-    lsup = df['Límite Sup [m]']
-    linf = df['Límite Inf [m]']
-    area_etr = df['Área [km²]']
-    lamina = df['Lámina ETR [m]']
-    filas_completas = df[['Límite Sup [m]', 'Área [km²]', 'Lámina ETR [m]']].notna().all(axis=1)
-
-    df['Prof. Media (PM) [m]'] = np.nan
-    df['% ETR'] = np.nan
-    df['Volumen [hm³/año]'] = np.nan
-
-    if filas_completas.any():
-        lsup_c = lsup[filas_completas]
-        linf_c = linf[filas_completas]
-        pm = np.where(linf_c.isna(), lsup_c, (lsup_c + linf_c) / 2.0)
-        pct_etr = np.where((pm < pme) & (pme > 0), ((pme - pm) / pme) * 100.0, 0.0)
-        vol = area_etr[filas_completas] * lamina[filas_completas] * (pct_etr / 100.0)
-        df.loc[filas_completas, 'Prof. Media (PM) [m]'] = pm
-        df.loc[filas_completas, '% ETR'] = pct_etr
-        df.loc[filas_completas, 'Volumen [hm³/año]'] = vol
-
-    return df
-
-def calcular_dvs_vectorizado(df_in):
-    """Calcula el cambio de almacenamiento volumétrico por polígono o rango de evolución."""
-    df = df_in.copy()
-    cols_numericas = ['Límite 1 [m]', 'Área [km²]', 'Sy']
-    for c in cols_numericas:
-        if c not in df.columns:
-            df[c] = np.nan
-        else:
-            df[c] = pd.to_numeric(df[c], errors='coerce')
-            
-    if 'Límite 2 [m]' in df.columns:
-        df['Límite 2 [m]'] = pd.to_numeric(df['Límite 2 [m]'], errors='coerce')
-    else:
-        df['Límite 2 [m]'] = np.nan
-
-    l1 = df['Límite 1 [m]']
-    l2 = df['Límite 2 [m]']
-    area = df['Área [km²]']
-    sy = df['Sy']
-    filas_completas = df[['Límite 1 [m]', 'Área [km²]', 'Sy']].notna().all(axis=1)
-
-    df['Evolución Media [m]'] = np.nan
-    df['Volumen Parcial [hm³]'] = np.nan
-
-    if filas_completas.any():
-        ev_media = np.where(l2[filas_completas].isna(), l1[filas_completas], (l1[filas_completas] + l2[filas_completas]) / 2.0)
-        vol_parcial = ev_media * area[filas_completas] * sy[filas_completas]
-        df.loc[filas_completas, 'Evolución Media [m]'] = ev_media
-        df.loc[filas_completas, 'Volumen Parcial [hm³]'] = vol_parcial
-
-    return df
+    return _calcular_flujo_core(df_in, preservar_volumen_existente=False)
 
 # ==========================================
 # Función para editor de tabla de flujo
@@ -520,7 +437,7 @@ def editor_tabla_flujo(df_guardado, widget_key, titulo, modo_hist, tabla_session
     df_editado = st.data_editor(
         df_guardado,
         num_rows="dynamic",
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         key=widget_key,
         column_config={
@@ -544,6 +461,7 @@ def editor_tabla_flujo(df_guardado, widget_key, titulo, modo_hist, tabla_session
         st.session_state[f'{tabla_session_key.split("_")[-1]}_acumulado'] = total
         st.session_state[f"mensaje_{tabla_session_key}"] = f"**Total {titulo}: {total:,.1f} hm³/año**"
         st.session_state[tabla_session_key] = df_calculado.reset_index(drop=True)
+        st.session_state.pop(widget_key, None)
         st.rerun()
 
     mensaje_key = f"mensaje_{tabla_session_key}"
@@ -638,7 +556,7 @@ with tab2:
 
     df_editado_usos = st.data_editor(
         df_base_usos[['Tipo de Uso', 'Volumen [hm³/año]', 'Porcentaje (%)']],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         key=widget_key_usos,
         column_config={
@@ -719,7 +637,7 @@ with tab2:
 
     df_editado_etr = st.data_editor(
         df_base_etr,
-        num_rows="dynamic", use_container_width=True, hide_index=True,
+        num_rows="dynamic", width="stretch", hide_index=True,
         key=key_etr,
         column_config={
             "Polígono / Zona": st.column_config.TextColumn("Zona ✏️"),
@@ -741,7 +659,7 @@ with tab2:
         etr_acumulado_tabla = calculado_df_etr['Volumen [hm³/año]'].sum(skipna=True)
         hist_res = st.session_state.get("historico_resultados", {}) if st.session_state.get("modo_historico", False) else {}        
         if st.session_state.get("modo_historico", False) and etr_acumulado_tabla == 0:
-            etr_acumulado = float(hist_res.get("ETR", 0.0))
+            etr_acumulado = safe_val(hist_res.get("ETR"), 0.0)
         else:
             etr_acumulado = etr_acumulado_tabla
         st.session_state.etr_acumulado = etr_acumulado
@@ -756,13 +674,14 @@ with tab2:
         etr_acumulado_tabla = calculado_df_etr['Volumen [hm³/año]'].sum(skipna=True)
         hist_res = st.session_state.get("historico_resultados", {}) if st.session_state.get("modo_historico", False) else {}        
         if st.session_state.get("modo_historico", False) and etr_acumulado_tabla == 0:
-            etr_acumulado = float(hist_res.get("ETR", 0.0))
+            etr_acumulado = safe_val(hist_res.get("ETR"), 0.0)
         else:
             etr_acumulado = etr_acumulado_tabla
         st.session_state.etr_acumulado = etr_acumulado
         st.session_state.calculado_df_etr = calculado_df_etr.reset_index(drop=True)
         st.session_state.table_etr = calculado_df_etr.reset_index(drop=True)
         st.session_state["mensaje_etr"] = f"**Total Evapotranspiración (ETR): {etr_acumulado:,.1f} hm³/año**"
+        st.session_state.pop(f"editor_reactivo_etr_{clave_actual}", None)
         st.rerun()
 
     etr_actual_val = st.session_state.get("etr_acumulado", 0.0)
@@ -777,15 +696,26 @@ with tab2:
     
     eas_actual = float(st.session_state.get("eas_acumulado", 0.0))
     val_ssb_def = eas_actual if eas_actual > 0 else ssb_init
-    val_ssb = col_oa1.number_input(
-        "Salidas de Agua Salobre (Sas) [hm³/año]:",
-        min_value=0.0,
-        value=val_ssb_def,
-        key=f"oa_ssb_{clave_actual}",
-        help="Por balance salino en equilibrio estacionario Sas = Eas. Se sincroniza con las Entradas Salobres (Eas)."
-    )
+    key_oa_ssb = f"oa_ssb_{clave_actual}"
     if eas_actual > 0:
-        val_ssb = eas_actual
+        st.session_state[key_oa_ssb] = eas_actual
+    if key_oa_ssb in st.session_state:
+        val_ssb = col_oa1.number_input(
+            "Salidas de Agua Salobre (Sas) [hm³/año]:",
+            min_value=0.0,
+            key=key_oa_ssb,
+            disabled=(eas_actual > 0),
+            help="Por balance salino en equilibrio estacionario Sas = Eas. Se sincroniza con las Entradas Salobres (Eas)."
+        )
+    else:
+        val_ssb = col_oa1.number_input(
+            "Salidas de Agua Salobre (Sas) [hm³/año]:",
+            min_value=0.0,
+            value=val_ssb_def,
+            key=key_oa_ssb,
+            disabled=(eas_actual > 0),
+            help="Por balance salino en equilibrio estacionario Sas = Eas. Se sincroniza con las Entradas Salobres (Eas)."
+        )
 
     val_dfb = col_oa2.number_input("Descarga Flujo Base (Dfb) [hm³/año]:", min_value=0.0,
                                    value=dfb_init, key=f"oa_dfb_{clave_actual}")
@@ -816,7 +746,7 @@ with tab3:
 
         df_editado_dvs = st.data_editor(
             df_base_dvs,
-            num_rows="dynamic", use_container_width=True, hide_index=True,
+            num_rows="dynamic", width="stretch", hide_index=True,
             key=key_dvs,
             column_config={
                 "Polígono / Rango": st.column_config.TextColumn("Rango ✏️"),
@@ -851,6 +781,7 @@ with tab3:
             st.session_state.calculado_df_dvs = calculado_df_dvs.reset_index(drop=True)
             st.session_state.table_dvs = calculado_df_dvs.reset_index(drop=True)
             st.session_state["mensaje_dvs"] = f"**Cambio de Almacenamiento Anualizado ΔV(S):** {dvs_anualizado:,.1f} hm³/año"
+            st.session_state.pop(f"editor_reactivo_dvs_{clave_actual}", None)
             st.rerun()
         else:
             dvs_anualizado = st.session_state.get('dvs_anualizado', 0.0)
@@ -879,23 +810,44 @@ with tab4:
     p_dfb = cp4.number_input("% DNC Dfb", min_value=0.0, max_value=100.0, value=p_dnc_init[3], key=f"p_dnc_dfb_{clave_actual}")
     p_dm  = cp5.number_input("% DNC Dm", min_value=0.0, max_value=100.0, value=p_dnc_init[4], key=f"p_dnc_dm_{clave_actual}")
 
-    etr_acumulado = st.session_state.get('etr_acumulado', 0.0)
-    sh_acumulado = st.session_state.get('sh_acumulado', 0.0)
-    eh_acumulado = st.session_state.get('eh_acumulado', 0.0)
-    eas_acumulado = st.session_state.get('eas_acumulado', 0.0)
-    dvs_anualizado = st.session_state.get('dvs_anualizado', 0.0)
-
-    DNC_ETR = etr_acumulado * (p_etr / 100)
-    DNC_Sh  = sh_acumulado * (p_sh / 100)
-    DNC_Ssb = val_ssb * (p_ssb / 100)
-    DNC_Dfb = val_dfb * (p_dfb / 100)
-    DNC_Dm  = val_dm * (p_dm / 100)
-
-    if st.session_state.get("modo_historico", False) and hist_res:
-        dnc_total_calc = hist_res.get("DNC_total", 0.0)
+    _modo_hist_act = bool(st.session_state.get("modo_historico", False) and hist_res)
+    if not _modo_hist_act:
+        _eh_live = calcular_flujo_vectorizado(df_editado_eh, False)
+        _eas_live = calcular_flujo_vectorizado(df_editado_eas, False)
+        _sh_live = calcular_flujo_vectorizado(df_editado_sh, False)
+        _etr_live = calcular_etr_vectorizado(df_editado_etr, PME)
+        eh_acumulado = float(_eh_live['Volumen [hm³/año]'].sum(skipna=True)) if not _eh_live.empty else 0.0
+        eas_acumulado = float(_eas_live['Volumen [hm³/año]'].sum(skipna=True)) if not _eas_live.empty else 0.0
+        sh_acumulado = float(_sh_live['Volumen [hm³/año]'].sum(skipna=True)) if not _sh_live.empty else 0.0
+        etr_acumulado = float(_etr_live['Volumen [hm³/año]'].sum(skipna=True)) if not _etr_live.empty else 0.0
+        if 'df_editado_dvs' in locals() and 'RDA' in locals() and RDA > 0 and not st.session_state.get("bloqueo_dvs", False):
+            _dvs_live = calcular_dvs_vectorizado(df_editado_dvs)
+            dvs_anualizado = float(_dvs_live['Volumen Parcial [hm³]'].sum(skipna=True)) / float(RDA) if not _dvs_live.empty else 0.0
+        else:
+            dvs_anualizado = float(st.session_state.get('dvs_anualizado', 0.0) or 0.0)
+        if eas_acumulado > 0:
+            val_ssb = round(eas_acumulado, 1)
+    else:
+        etr_acumulado = st.session_state.get('etr_acumulado', 0.0)
+        sh_acumulado = st.session_state.get('sh_acumulado', 0.0)
+        eh_acumulado = st.session_state.get('eh_acumulado', 0.0)
+        eas_acumulado = st.session_state.get('eas_acumulado', 0.0)
+        dvs_anualizado = st.session_state.get('dvs_anualizado', 0.0)
+    _bal_pre = calcular_componentes_nom011(
+        bombeo=bombeo_calc, etr=etr_acumulado, sh=sh_acumulado, ssb=val_ssb,
+        dfb=val_dfb, dm=val_dm, dvs=dvs_anualizado, eh=eh_acumulado,
+        eas=eas_acumulado, rr=rr_val,
+        pct_dnc_etr=p_etr, pct_dnc_sh=p_sh, pct_dnc_ssb=p_ssb,
+        pct_dnc_dfb=p_dfb, pct_dnc_dm=p_dm, veas=veas_calc,
+        dnc_override=safe_val(hist_res.get("DNC_total"), 0.0) if _modo_hist_act else None,
+        rv_override=safe_val(hist_res.get("Rv"), 0.0) if _modo_hist_act else None,
+    )
+    DNC_ETR, DNC_Sh, DNC_Ssb, DNC_Dfb, DNC_Dm = _bal_pre["dnc_detalle"]
+    if _modo_hist_act:
+        dnc_total_calc = _bal_pre["dnc_total"]
         etiqueta_dnc = "DNC Total (Histórico Oficial)"
     else:
-        dnc_total_calc = sum([DNC_ETR, DNC_Sh, DNC_Ssb, DNC_Dfb, DNC_Dm])
+        dnc_total_calc = _bal_pre["dnc_total"]
         etiqueta_dnc = "DNC Total Calculada"
 
     with st.container(border=True):
@@ -904,24 +856,22 @@ with tab4:
     st.markdown("---")
     st.subheader("Cálculo Automático de Recarga Vertical (Rv) por Balance")
 
-    # Homologación estricta de componentes a 1 decimal para evitar discrepancias por redondeo independiente
-    b_1d = round(float(bombeo_calc), 1)
-    etr_1d = round(float(etr_acumulado), 1)
-    sh_1d = round(float(sh_acumulado), 1)
-    ssb_1d = round(float(val_ssb), 1)
-    dfb_1d = round(float(val_dfb), 1)
-    dm_1d = round(float(val_dm), 1)
-    dvs_1d = round(float(dvs_anualizado), 1)
-    eh_1d = round(float(eh_acumulado), 1)
-    eas_1d = round(float(eas_acumulado), 1)
-    rr_1d = round(float(rr_val), 1)
+    b_1d = _bal_pre["b_1d"]
+    etr_1d = _bal_pre["etr_1d"]
+    sh_1d = _bal_pre["sh_1d"]
+    ssb_1d = _bal_pre["ssb_1d"]
+    dfb_1d = _bal_pre["dfb_1d"]
+    dm_1d = _bal_pre["dm_1d"]
+    dvs_1d = _bal_pre["dvs_1d"]
+    eh_1d = _bal_pre["eh_1d"]
+    eas_1d = _bal_pre["eas_1d"]
+    rr_1d = _bal_pre["rr_1d"]
 
-    if st.session_state.get("modo_historico", False) and hist_res:
-        val_rv_calc = hist_res.get("Rv", 0.0)
+    if _modo_hist_act:
+        val_rv_calc = _bal_pre["rv"]
         etiqueta_rv = "Recarga Vertical (Rv) (Histórico Oficial)"
     else:
-        val_rv_calc = round(b_1d + etr_1d + sh_1d + ssb_1d + dfb_1d + dm_1d +
-                            dvs_1d - eh_1d - eas_1d - rr_1d, 1)
+        val_rv_calc = _bal_pre["rv"]
         etiqueta_rv = "Recarga Vertical Resultante (Rv)"
 
     with st.container(border=True):
@@ -951,11 +901,20 @@ with tab4:
     p_ri = st.number_input("¿Qué porcentaje (%) de la Rv constituye la Recarga Incidental (Ri)?",
                            min_value=0.0, value=p_ri_init, key=f"p_ri_field_{clave_actual}")
 
-    if st.session_state.get("modo_historico", False) and hist_res:
-        val_ri_calc = hist_res.get("Ri", 0.0)
+    _bal_fin = calcular_componentes_nom011(
+        bombeo=bombeo_calc, etr=etr_acumulado, sh=sh_acumulado, ssb=val_ssb,
+        dfb=val_dfb, dm=val_dm, dvs=dvs_anualizado, eh=eh_acumulado,
+        eas=eas_acumulado, rr=rr_val,
+        pct_dnc_etr=p_etr, pct_dnc_sh=p_sh, pct_dnc_ssb=p_ssb,
+        pct_dnc_dfb=p_dfb, pct_dnc_dm=p_dm, pct_ri=p_ri, veas=veas_calc,
+        dnc_override=dnc_total_calc, rv_override=val_rv_calc,
+        ri_override=safe_val(hist_res.get("Ri"), 0.0) if _modo_hist_act else None,
+    )
+    if _modo_hist_act:
+        val_ri_calc = _bal_fin["ri"]
         etiqueta_ri = "Recarga Incidental (Ri) (Histórico Oficial)"
     else:
-        val_ri_calc = round(val_rv_calc * (p_ri / 100), 1)
+        val_ri_calc = _bal_fin["ri"]
         etiqueta_ri = "Recarga Incidental Resultante (Ri)"
 
     with st.container(border=True):
@@ -965,9 +924,9 @@ with tab4:
 with tab5:
     st.header("⚖️ Balance Final y Disponibilidad")
 
-    Recarga_Total = round(rr_1d + eh_1d + val_rv_calc, 1)
-    Descarga_Total = round(b_1d + sh_1d + etr_1d + ssb_1d + dfb_1d + dm_1d, 1)
-    Disponibilidad = round(Recarga_Total - dnc_total_calc - veas_calc, 6)
+    Recarga_Total = _bal_fin["recarga_total"]
+    Descarga_Total = _bal_fin["descarga_total"]
+    Disponibilidad = _bal_fin["disponibilidad"]
 
     with st.container(border=True):
         c1, c2, c3 = st.columns(3)
@@ -1008,7 +967,7 @@ with tab5:
             totals={"marker": {"color": "#2980b9" if Disponibilidad >= 0 else "#c0392b"}}
         ))
         fig.update_layout(height=400, margin=dict(l=20, r=20, t=30, b=20), plot_bgcolor='rgba(0,0,0,0)')
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with col_docs:
         st.subheader("📑 Documentación")
@@ -1048,15 +1007,15 @@ with tab5:
             st.session_state.pop("bytes_excel_balance", None)
 
         if st.session_state.get("bytes_excel_balance") is None:
-            if st.button("📊 Preparar Matriz de Cálculo (Excel)", type="primary", use_container_width=True,
+            if st.button("📊 Preparar Matriz de Cálculo (Excel)", type="primary", width="stretch",
                          disabled=error_critico, key=f"btn_prep_excel_{clave_actual}"):
                 st.session_state["bytes_excel_balance"] = generar_excel_matriz(
                     df_resumen=df_resumen_excel,
                     df_eh=calcular_flujo_vectorizado(df_editado_eh, modo_hist_excel),
                     df_usos=df_editado_usos.copy(),
                     df_sh=calcular_flujo_vectorizado(df_editado_sh, modo_hist_excel),
-                    df_etr=df_editado_etr.copy(),
-                    df_dvs=dvs_excel,
+                    df_etr=calcular_etr_vectorizado(df_editado_etr, PME),
+                    df_dvs=calcular_dvs_vectorizado(dvs_excel) if not dvs_excel.empty else dvs_excel,
                     df_eas=calcular_flujo_vectorizado(df_editado_eas, modo_hist_excel),
                     dvs_anualizado=dvs_1d,
                     fuente_b=fuente_b,
@@ -1076,7 +1035,7 @@ with tab5:
                 file_name=f"Matriz_Calculo_{clave_actual}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 disabled=error_critico
             )
 
@@ -1087,7 +1046,7 @@ with tab5:
 
         if st.session_state.get("modo_historico", False):
             st.warning("🔒 Guardado bloqueado (Histórico)")
-            if st.button("🔄 Capturar nuevo año",type="primary", use_container_width=True):
+            if st.button("🔄 Capturar nuevo año",type="primary", width="stretch"):
                 st.session_state["datos_drive_cargados"] = "LIMPIO"
                 st.session_state["modo_historico"] = False
                 st.session_state["veas_historico"] = None
@@ -1102,36 +1061,60 @@ with tab5:
             if _existentes:
                 st.warning(f"⚠️ Ya hay un balance de {anio_guardado} en Drive ({_existentes[0]}). Guardar puede sobrescribirlo o crear otra versión; el Reporte Anual usa la modificada más reciente.")
 
-            if st.button("📤 Guardar en Drive", type="primary", use_container_width=True, disabled=error_critico):
+            if st.button("📤 Guardar en Drive", type="primary", width="stretch", disabled=error_critico):
                 def df_to_records(df):
                     if df.empty:
                         return []
                     return df.astype(object).where(pd.notnull(df), None).to_dict('records')
 
-                # La tabla de usos se toma del editor (la misma fuente de B_total); antes salía de la última tabla "calculada".
+                # Sincronizar tablas y acumulados desde los editores vigentes para que Drive refleje
+                # exactamente los datos mostrados en pantalla y exportados a Excel.
+                _eh_g = calcular_flujo_vectorizado(df_editado_eh, False).reset_index(drop=True)
+                _eas_g = calcular_flujo_vectorizado(df_editado_eas, False).reset_index(drop=True)
+                _sh_g = calcular_flujo_vectorizado(df_editado_sh, False).reset_index(drop=True)
+                _etr_g = calcular_etr_vectorizado(df_editado_etr, PME).reset_index(drop=True)
+                _dvs_g = calcular_dvs_vectorizado(dvs_excel).reset_index(drop=True) if not dvs_excel.empty else st.session_state.table_dvs.copy()
+
+                _eh_tot_g = round(float(_eh_g['Volumen [hm³/año]'].sum(skipna=True)), 1)
+                _eas_tot_g = round(float(_eas_g['Volumen [hm³/año]'].sum(skipna=True)), 1)
+                _sh_tot_g = round(float(_sh_g['Volumen [hm³/año]'].sum(skipna=True)), 1)
+                _etr_tot_g = round(float(_etr_g['Volumen [hm³/año]'].sum(skipna=True)), 1)
+                _rda_g = RDA if 'RDA' in locals() and RDA > 0 else 5
+                _dvs_anual_g = float(_dvs_g['Volumen Parcial [hm³]'].sum(skipna=True)) / float(_rda_g) if 'Volumen Parcial [hm³]' in _dvs_g.columns else dvs_1d
+                _ssb_g = _eas_tot_g if _eas_tot_g > 0 else ssb_1d
+
                 _usos_guardar = df_editado_usos[['Tipo de Uso', 'Volumen [hm³/año]']].copy()
                 _usos_guardar['Volumen [hm³/año]'] = pd.to_numeric(_usos_guardar['Volumen [hm³/año]'], errors='coerce').fillna(0.0)
+                _b_g = float(_usos_guardar['Volumen [hm³/año]'].sum(skipna=True))
+
+                _bal_g = calcular_componentes_nom011(
+                    bombeo=_b_g, etr=_etr_tot_g, sh=_sh_tot_g, ssb=_ssb_g,
+                    dfb=dfb_1d, dm=dm_1d, dvs=_dvs_anual_g, eh=_eh_tot_g,
+                    eas=_eas_tot_g, rr=rr_1d,
+                    pct_dnc_etr=p_etr, pct_dnc_sh=p_sh, pct_dnc_ssb=p_ssb,
+                    pct_dnc_dfb=p_dfb, pct_dnc_dm=p_dm, pct_ri=p_ri, veas=veas_calc,
+                )
 
                 diccionario_balance = {
                     "configuracion": {
                         "rr_val": rr_1d, "PME": PME,
                         "periodo_dvs": {"a_base": a_base, "a_tope": a_tope},
-                        "otras_salidas": {"Ssb": ssb_1d, "Dfb": dfb_1d, "Dm": dm_1d},
+                        "otras_salidas": {"Ssb": _ssb_g, "Dfb": dfb_1d, "Dm": dm_1d},
                         "dnc_params": {"p_etr": p_etr, "p_sh": p_sh, "p_ssb": p_ssb, "p_dfb": p_dfb, "p_dm": p_dm},
                         "p_ri": p_ri, "fuente_b": fuente_b, "anio_b": anio_b
                     },
                     "resultados": {
-                        "Rv": val_rv_calc, "Ri": val_ri_calc, "Recarga_Total": Recarga_Total,
-                        "B_total": b_1d, "DNC_total": dnc_total_calc, "VEAS": veas_calc,
-                        "DVS": dvs_1d, "ETR": etr_1d, "Disponibilidad_Oficial": Disponibilidad
+                        "Rv": _bal_g["rv"], "Ri": _bal_g["ri"], "Recarga_Total": _bal_g["recarga_total"],
+                        "B_total": _bal_g["b_1d"], "DNC_total": _bal_g["dnc_total"], "VEAS": veas_calc,
+                        "DVS": _bal_g["dvs_1d"], "ETR": _bal_g["etr_1d"], "Disponibilidad_Oficial": _bal_g["disponibilidad"]
                     },
                     "tablas": {
-                        "eh": df_to_records(st.session_state.table_eh),
+                        "eh": df_to_records(_eh_g),
                         "usos": df_to_records(_usos_guardar),
-                        "sh": df_to_records(st.session_state.table_sh),
-                        "etr": df_to_records(st.session_state.table_etr),
-                        "dvs": df_to_records(st.session_state.table_dvs),
-                        "eas": df_to_records(st.session_state.table_eas),
+                        "sh": df_to_records(_sh_g),
+                        "etr": df_to_records(_etr_g),
+                        "dvs": df_to_records(_dvs_g),
+                        "eas": df_to_records(_eas_g),
                     }
                 }
                 with st.spinner("☁️ Subiendo a Drive..."):

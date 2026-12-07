@@ -15,12 +15,14 @@ Módulo de Modelo Geológico y Conceptual 3D (Estación de Trabajo Geocientífic
 - Exportación SIG oficial bajo demanda (callable + on_click="ignore"): GeoTIFF, Shapefile, KMZ y CSV.
 """
 
+import gc
 import html as _html
 import io
 import json
 import logging
 import math
 import os
+import random
 import re
 import tempfile
 import threading
@@ -42,20 +44,33 @@ from pyproj import Geod, Transformer
 from shapely.geometry import Point
 from shapely.ops import transform as shapely_transform
 import streamlit as st
-import streamlit.components.v1 as components
 
 from core.data_loader import (
     DIRECTORIO_RAIZ,
     cargar_catalogo,
+    limpiar_cache_disco_lru,
     normalizar_clave,
     normalizar_serie_clave,
     obtener_datos_maestros_compartidos,
 )
+from core.maplibre_builder import (
+    MAPLIBRE_CORE_ASSETS,
+    MAPLIBRE_FULLSCREEN_CTRL_JS,
+    MAPLIBRE_JS_ESCAPE,
+    MAPLIBRE_PMTILES_RESOLVER_JS,
+    json_seguro as _json_seguro,
+    renderizar_html_iframe,
+)
 from core.pmtiles_server import obtener_url_pmtiles
 from core.puntos import detectar_columnas_puntos
+from utils.formatters import sanear_df_excel
 from utils.styles import banner_institucional, inyectar_css_oficial
 
 logger = logging.getLogger(__name__)
+
+
+class _OmitirCache(Exception):
+    """Evita que @st.cache_data conserve fallos transitorios durante 1 hora."""
 
 # =======================================================
 # 🎨 1. CONFIGURACIÓN Y UTILIDADES DE SEGURIDAD
@@ -69,17 +84,6 @@ ORIGIN_SHIFT_3857 = 20037508.342789244  # pi * R_WGS84
 MIN_TERRESTRIAL_ELEV_M = -12.0  # Laguna Salada (-10 m) es el punto terrestre más bajo de México
 MAX_TESELAS_DEM = 400  # tope de teselas (~105 MB de malla base) para proteger la memoria
 GEOD_WGS84 = Geod(ellps="WGS84")
-
-
-def _json_seguro(texto: str) -> str:
-    """JSON apto para incrustar en <script>: evita rupturas con '</script>', '<!--' o separadores Unicode."""
-    return (
-        str(texto)
-        .replace("</", "<\\/")
-        .replace("<!--", "<\\!--")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
 
 
 def _normalizar_texto_clave(texto) -> str:
@@ -191,11 +195,8 @@ def _pozos_para_visor(lista: list) -> list:
 
 
 def _render_html_visor(html_code: str, height: int = 760):
-    """Renderiza el visor HTML usando st.iframe (Streamlit 1.58+) con respaldo a components.html."""
-    if hasattr(st, "iframe"):
-        st.iframe(html_code, height=height)
-    else:
-        components.html(html_code, height=height)
+    """Renderiza el visor HTML usando core.maplibre_builder.renderizar_html_iframe (st.iframe)."""
+    renderizar_html_iframe(html_code, height=height)
 
 
 def _extraer_geometrias_por_familia(gdf: gpd.GeoDataFrame, familia: str) -> gpd.GeoDataFrame:
@@ -242,8 +243,8 @@ def _rerun_app():
 st.subheader("🧊 Estación de Trabajo: Modelo Conceptual 3D")
 st.caption("Modelación geológica y física 3D: Bloque aislado a escala real calibrada, estructuras 1:50k SGM y pozos con profundidad real.")
 
-if "lista_marcadores" not in st.session_state:
-    st.session_state["lista_marcadores"] = []
+if "lista_marcadores_mc" not in st.session_state:
+    st.session_state["lista_marcadores_mc"] = []
 if "csv_uploader_key_mc" not in st.session_state:
     st.session_state["csv_uploader_key_mc"] = 0
 if "mc_pts_ver" not in st.session_state:
@@ -421,6 +422,12 @@ def _activar_acuifero_en_sesion(acuif: dict):
 # =======================================================
 # 📍 4. GESTOR DE PUNTOS CON PROFUNDIDAD REAL (SINCRONIZADO)
 # =======================================================
+def _avanzar_version_puntos_mc(v_actual: int) -> None:
+    for _pref in ("mc_nombre_punto_", "mc_tipo_punto_", "mc_lat_punto_", "mc_lon_punto_", "mc_prof_punto_", "mc_ne_punto_"):
+        st.session_state.pop(f"{_pref}{v_actual}", None)
+    st.session_state["mc_pts_ver"] = v_actual + 1
+
+
 @st.fragment
 def renderizar_controles_puntos():
     v = st.session_state.get("mc_pts_ver", 0)
@@ -470,7 +477,7 @@ def renderizar_controles_puntos():
                 nuevo_pto = {
                     "lat": float(lat_val),
                     "lon": lon_final,
-                    "nombre": nom_val.strip() if nom_val.strip() else f"Punto {len(st.session_state['lista_marcadores']) + 1}",
+                    "nombre": nom_val.strip() if nom_val.strip() else f"Punto {len(st.session_state['lista_marcadores_mc']) + 1}",
                     "tipo": tipo_val,
                     "profundidad": float(prof_val),
                     "nivel_estatico": float(ne_val) if ne_val > 0 else None,
@@ -480,19 +487,19 @@ def renderizar_controles_puntos():
                         "⚠️ El Nivel Estático es mayor o igual a la profundidad; el pozo se dibujará sin columna saturada.",
                         icon="⚠️",
                     )
-                st.session_state["lista_marcadores"].append(nuevo_pto)
+                st.session_state["lista_marcadores_mc"].append(nuevo_pto)
                 acuif = auto_identificar_acuifero_por_coordenadas(lat_val, lon_final, gdf_m)
                 if acuif:
                     _activar_acuifero_en_sesion(acuif)
                     st.toast(f"📍 Acuífero detectado: {acuif['clave']} - {acuif['nombre']}", icon="📍")
                 else:
                     st.toast("⚠️ Punto agregado fuera de los límites oficiales de acuíferos.", icon="⚠️")
-                st.session_state["mc_pts_ver"] = v + 1
+                _avanzar_version_puntos_mc(v)
                 _rerun_app()
 
         if btn_c2.button("🧹 Limpiar", width="stretch", type="secondary", key="btn_limp_manual_mc"):
-            st.session_state["lista_marcadores"] = []
-            st.session_state["mc_pts_ver"] = v + 1
+            st.session_state["lista_marcadores_mc"] = []
+            _avanzar_version_puntos_mc(v)
             st.session_state["csv_uploader_key_mc"] = st.session_state.get("csv_uploader_key_mc", 0) + 1
             _rerun_app()
 
@@ -507,20 +514,30 @@ def renderizar_controles_puntos():
 
         c_csv1, c_csv2 = st.columns(2)
         if c_csv2.button("🧹 Limpiar", width="stretch", type="secondary", key="btn_limp_csv_mc"):
-            st.session_state["lista_marcadores"] = []
-            st.session_state["mc_pts_ver"] = v + 1
+            st.session_state["lista_marcadores_mc"] = []
+            _avanzar_version_puntos_mc(v)
             st.session_state["csv_uploader_key_mc"] = st.session_state.get("csv_uploader_key_mc", 0) + 1
             _rerun_app()
 
         if archivo_csv is not None:
             if c_csv1.button("🚀 Cargar", width="stretch", type="primary", key="btn_cargar_csv_mc"):
                 try:
+                    if (getattr(archivo_csv, "size", 0) or 0) > 30 * 1024 * 1024:
+                        raise ValueError("El archivo CSV supera el límite permitido de 30 MB.")
                     archivo_csv.seek(0)
                     try:
                         df_p = pd.read_csv(archivo_csv, sep=None, engine="python", encoding="utf-8-sig")
                     except Exception:
                         archivo_csv.seek(0)
-                        df_p = pd.read_csv(archivo_csv, sep=";", encoding="latin1")
+                        try:
+                            df_p = pd.read_csv(archivo_csv, sep=None, engine="python", encoding="latin1")
+                        except Exception:
+                            archivo_csv.seek(0)
+                            try:
+                                df_p = pd.read_csv(archivo_csv, sep=";", encoding="utf-8-sig")
+                            except Exception:
+                                archivo_csv.seek(0)
+                                df_p = pd.read_csv(archivo_csv, sep=";", encoding="latin1")
 
                     df_p.columns = df_p.columns.astype(str).str.strip().str.upper()
 
@@ -529,6 +546,9 @@ def renderizar_controles_puntos():
                     col_color, col_prof, col_ne = _cols["color"], _cols["profundidad"], _cols["nivel_estatico"]
 
                     if col_lat and col_lon:
+                        if len(df_p) > 10000:
+                            st.warning("⚠️ El archivo supera 10,000 filas; se cargarán únicamente los primeros 10,000 registros.")
+                            df_p = df_p.head(10000)
                         nuevos_puntos = []
                         acuifero_detectado = None
 
@@ -574,7 +594,9 @@ def renderizar_controles_puntos():
                                     acuifero_detectado = auto_identificar_acuifero_por_coordenadas(lat_v, lon_final, gdf_m)
 
                         if nuevos_puntos:
-                            st.session_state["lista_marcadores"].extend(nuevos_puntos)
+                            st.session_state["lista_marcadores_mc"].extend(nuevos_puntos)
+                            if len(st.session_state["lista_marcadores_mc"]) > 10000:
+                                st.session_state["lista_marcadores_mc"] = st.session_state["lista_marcadores_mc"][-10000:]
                             if acuifero_detectado:
                                 _activar_acuifero_en_sesion(acuifero_detectado)
                                 st.toast(
@@ -594,11 +616,11 @@ def renderizar_controles_puntos():
         else:
             c_csv1.button("🚀 Cargar", width="stretch", type="primary", disabled=True, key="btn_cargar_csv_dis_mc")
 
-    n_marcadores = len(st.session_state["lista_marcadores"])
+    n_marcadores = len(st.session_state["lista_marcadores_mc"])
     if n_marcadores > 0:
         st.caption(f"📌 **{n_marcadores}** punto(s) en sesión")
         # Capturar copia por valor: st.download_button(data=callable) corre en hilo sin st.session_state
-        _pts_snapshot = [dict(p) for p in st.session_state["lista_marcadores"]]
+        _pts_snapshot = [dict(p) for p in st.session_state["lista_marcadores_mc"]]
 
         def _csv_puntos_bytes(pts=_pts_snapshot) -> bytes:
             df_desc = pd.DataFrame(pts).rename(
@@ -616,7 +638,7 @@ def renderizar_controles_puntos():
                 for c in ["Infraestructura", "Nombre", "Lat", "Long", "Profundidad_m", "Nivel_Estatico_m"]
                 if c in df_desc.columns
             ]
-            return df_desc[cols_c].to_csv(index=False).encode("utf-8-sig")
+            return sanear_df_excel(df_desc[cols_c]).to_csv(index=False).encode("utf-8-sig")
 
         st.download_button(
             label="⬇️ Descargar Puntos (CSV)",
@@ -769,7 +791,7 @@ if coincidencias is None or coincidencias.empty:
     st.stop()
 
 datos_ac = coincidencias.iloc[0]
-geom_ac = datos_ac.geometry
+geom_ac = shapely.from_wkb(shapely.to_wkb(datos_ac.geometry))
 minx, miny, maxx, maxy = geom_ac.bounds
 centro_lon = (minx + maxx) / 2.0
 centro_lat = (miny + maxy) / 2.0
@@ -809,34 +831,89 @@ def resolucion_dem_m(zoom: int, lat: float) -> float:
     return 156543.03392 * math.cos(math.radians(lat)) / (2.0 ** zoom)
 
 
-def _descargar_tesela_terrarium(session: requests.Session, x: int, y: int, zoom_level: int):
+_dem_thread_local = threading.local()
+
+
+def _obtener_sesion_dem_hilo() -> requests.Session:
+    """Devuelve una sesión requests dedicada por hilo (requests.Session no es thread-safe)."""
+    sess = getattr(_dem_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        sess.mount("https://", adapter)
+        _dem_thread_local.session = sess
+    return sess
+
+
+def _descargar_tesela_terrarium(x: int, y: int, zoom_level: int):
     url = f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom_level}/{x}/{y}.png"
+    session = _obtener_sesion_dem_hilo()
+    ultimo_err = None
     for intento in range(3):
+        espera = 0.4 * (intento + 1) + random.uniform(0.05, 0.25)
         try:
             r = session.get(url, timeout=10)
             if r.status_code == 200:
-                img = Image.open(io.BytesIO(r.content)).convert("RGB")
-                arr = np.asarray(img, dtype=np.float32)
+                with Image.open(io.BytesIO(r.content)) as img_raw:
+                    img = img_raw.convert("RGB")
+                    arr = np.asarray(img, dtype=np.float32)
                 elev = (arr[:, :, 0] * 256.0 + arr[:, :, 1] + arr[:, :, 2] / 256.0) - 32768.0
                 return (x, y, elev)
             if r.status_code == 404:
-                break
-        except Exception:
-            pass
-        time.sleep(0.4 * (intento + 1))
+                return (x, y, None)
+            if r.status_code in (429, 503):
+                ra = r.headers.get("Retry-After")
+                if ra and str(ra).isdigit():
+                    espera = min(5.0, float(ra)) + random.uniform(0.05, 0.3)
+            ultimo_err = f"HTTP {r.status_code}"
+        except Exception as exc:
+            ultimo_err = exc
+        time.sleep(espera)
+    if ultimo_err is not None:
+        logger.warning("Fallo descargando tesela DEM (%d/%d/%d): %s", zoom_level, x, y, ultimo_err)
     return (x, y, None)
+
+
+@st.cache_resource(show_spinner=False)
+def _registro_locks_dem() -> dict:
+    """Almacén en memoria de candados por acuífero para descargas DEM concurrentes."""
+    return {"_guard": threading.Lock(), "locks": {}}
+
+
+def _obtener_lock_dem(clave_lock: str) -> threading.Lock:
+    reg = _registro_locks_dem()
+    with reg["_guard"]:
+        lock = reg["locks"].get(clave_lock)
+        if lock is None:
+            lock = threading.Lock()
+            reg["locks"][clave_lock] = lock
+        return lock
+
+
+def _resolver_carpeta_cache_escribible(subcarpeta: str, fallback_nombre: str) -> Path:
+    primaria = DIRECTORIO_RAIZ / "data" / subcarpeta
+    try:
+        primaria.mkdir(parents=True, exist_ok=True)
+        prueba = primaria / f".write_test_{os.getpid()}_{threading.get_ident()}"
+        prueba.write_bytes(b"")
+        prueba.unlink()
+        return primaria
+    except OSError:
+        respaldo = Path(tempfile.gettempdir()) / fallback_nombre
+        respaldo.mkdir(parents=True, exist_ok=True)
+        return respaldo
 
 
 def obtener_o_generar_dem_acuifero(geom_acuifero, clave_ac: str, zoom_level: int = 12) -> Path:
     """Descarga el DEM en EPSG:3857, filtra batimetría oceánica y reproyecta exactamente a EPSG:4326."""
     import rasterio
-    import rasterio.mask
+    from rasterio.features import geometry_mask
     from rasterio.transform import from_bounds
     from rasterio.warp import Resampling, calculate_default_transform, reproject
+    from rasterio.windows import Window, from_bounds as window_from_bounds, transform as window_transform
 
     zoom_level = zoom_para_limite(geom_acuifero.bounds, zoom_level)
-    carpeta_cache = DIRECTORIO_RAIZ / "data" / "cache_dem"
-    carpeta_cache.mkdir(parents=True, exist_ok=True)
+    carpeta_cache = _resolver_carpeta_cache_escribible("cache_dem", "conagua_cache_dem")
     ruta_tif = carpeta_cache / f"DEM_{clave_ac}_z{zoom_level}.tif"
     ruta_ok = ruta_tif.with_suffix(".ok")
 
@@ -846,6 +923,26 @@ def obtener_o_generar_dem_acuifero(geom_acuifero, clave_ac: str, zoom_level: int
                 return ruta_tif
         except OSError:
             pass
+
+    with _obtener_lock_dem(f"{clave_ac}_z{zoom_level}"):
+        if ruta_tif.exists() and ruta_ok.exists():
+            try:
+                if ruta_ok.read_text(encoding="utf-8").strip() == DEM_CACHE_VERSION:
+                    return ruta_tif
+            except OSError:
+                pass
+        return _construir_dem_acuifero_en_disco(
+            geom_acuifero, clave_ac, zoom_level, carpeta_cache, ruta_tif, ruta_ok,
+            rasterio, geometry_mask, from_bounds, Resampling, calculate_default_transform,
+            reproject, Window, window_from_bounds, window_transform,
+        )
+
+
+def _construir_dem_acuifero_en_disco(
+    geom_acuifero, clave_ac: str, zoom_level: int, carpeta_cache: Path, ruta_tif: Path, ruta_ok: Path,
+    rasterio, geometry_mask, from_bounds, Resampling, calculate_default_transform,
+    reproject, Window, window_from_bounds, window_transform,
+) -> Path:
 
     bx0, by0, bx1, by1 = geom_acuifero.bounds
     x_start, y_start = deg2num(by1, bx0, zoom_level)
@@ -857,28 +954,26 @@ def obtener_o_generar_dem_acuifero(geom_acuifero, clave_ac: str, zoom_level: int
 
     tareas = [(x, y) for y in range(y_start, y_end + 1) for x in range(x_start, x_end + 1)]
     fallidas = 0
-    session = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
-    session.mount("https://", adapter)
-    try:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = [executor.submit(_descargar_tesela_terrarium, session, x, y, zoom_level) for x, y in tareas]
-            for fut in futures:
-                x, y, elev = fut.result()
-                if elev is None:
-                    fallidas += 1
-                    continue
-                malla_3857[
-                    (y - y_start) * 256 : (y - y_start + 1) * 256,
-                    (x - x_start) * 256 : (x - x_start + 1) * 256,
-                ] = elev
-    finally:
-        session.close()
+    exitosas = 0
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(_descargar_tesela_terrarium, x, y, zoom_level) for x, y in tareas]
+        for fut in futures:
+            x, y, elev = fut.result()
+            if elev is None:
+                fallidas += 1
+                continue
+            exitosas += 1
+            malla_3857[
+                (y - y_start) * 256 : (y - y_start + 1) * 256,
+                (x - x_start) * 256 : (x - x_start + 1) * 256,
+            ] = elev
 
-    if fallidas:
+    if exitosas == 0 or (fallidas > max(2, int(len(tareas) * 0.15))):
         raise RuntimeError(
             f"No se pudieron descargar {fallidas} de {len(tareas)} teselas de elevación. Intenta de nuevo en unos minutos."
         )
+    if fallidas:
+        logger.warning("DEM %s: %d/%d teselas sin dato; se mantiene nodata parcial.", clave_ac, fallidas, len(tareas))
 
     # 1. Filtrar batimetría oceánica y huecos SRTM (< -12 msnm)
     malla_3857[malla_3857 < MIN_TERRESTRIAL_ELEV_M] = -9999.0
@@ -892,41 +987,43 @@ def obtener_o_generar_dem_acuifero(geom_acuifero, clave_ac: str, zoom_level: int
     south_3857 = ORIGIN_SHIFT_3857 - (y_end + 1) * tile_m
     transform_3857 = from_bounds(west_3857, south_3857, east_3857, north_3857, malla_3857.shape[1], malla_3857.shape[0])
 
-    # 3. Recortar primero en EPSG:3857 (reduce drásticamente los píxeles a reproyectar)
+    # 3. Recortar primero en EPSG:3857 sin MemoryFile intermedio (evita 3 copias simultáneas en RAM)
     tr_to_3857 = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
     geom_3857 = shapely_transform(tr_to_3857.transform, geom_acuifero).buffer(tile_m * 0.05)
 
-    with rasterio.MemoryFile() as mem_src:
-        with mem_src.open(
-            driver="GTiff",
-            height=malla_3857.shape[0],
-            width=malla_3857.shape[1],
-            count=1,
-            dtype="float32",
-            crs="EPSG:3857",
-            transform=transform_3857,
-            nodata=-9999.0,
-        ) as ds_3857:
-            ds_3857.write(malla_3857, 1)
-            crop_3857, crop_trans_3857 = rasterio.mask.mask(
-                ds_3857,
-                [geom_3857.__geo_interface__],
-                crop=True,
-                all_touched=True,
-                nodata=-9999.0,
-            )
+    h_malla, w_malla = malla_3857.shape
+    win_3857_raw = window_from_bounds(*geom_3857.bounds, transform=transform_3857)
+    r0_3857 = max(0, int(math.floor(win_3857_raw.row_off)))
+    c0_3857 = max(0, int(math.floor(win_3857_raw.col_off)))
+    r1_3857 = min(h_malla, int(math.ceil(win_3857_raw.row_off + win_3857_raw.height)))
+    c1_3857 = min(w_malla, int(math.ceil(win_3857_raw.col_off + win_3857_raw.width)))
+    if r1_3857 <= r0_3857 or c1_3857 <= c0_3857:
+        r0_3857, c0_3857, r1_3857, c1_3857 = 0, 0, h_malla, w_malla
+    win_3857 = Window(c0_3857, r0_3857, c1_3857 - c0_3857, r1_3857 - r0_3857)
+    crop_trans_3857 = window_transform(win_3857, transform_3857)
+    crop_3857 = malla_3857[r0_3857:r1_3857, c0_3857:c1_3857].copy()
 
-    del malla_3857  # liberar RAM de inmediato
+    del malla_3857  # liberar RAM de inmediato antes de enmascarar y reproyectar
+
+    mask_3857 = geometry_mask(
+        [geom_3857.__geo_interface__],
+        out_shape=crop_3857.shape,
+        transform=crop_trans_3857,
+        all_touched=True,
+        invert=True,
+    )
+    crop_3857[~mask_3857] = -9999.0
+    del mask_3857
 
     # 4. Reproyectar el recorte EPSG:3857 -> EPSG:4326 con exactitud geodésica
-    src_h, src_w = crop_3857.shape[1], crop_3857.shape[2]
+    src_h, src_w = crop_3857.shape
     src_bounds = rasterio.transform.array_bounds(src_h, src_w, crop_trans_3857)
     dst_transform, dst_w, dst_h = calculate_default_transform(
         "EPSG:3857", "EPSG:4326", src_w, src_h, *src_bounds
     )
     arr_4326 = np.full((dst_h, dst_w), -9999.0, dtype=np.float32)
     reproject(
-        source=crop_3857[0],
+        source=crop_3857,
         destination=arr_4326,
         src_transform=crop_trans_3857,
         src_crs="EPSG:3857",
@@ -937,54 +1034,66 @@ def obtener_o_generar_dem_acuifero(geom_acuifero, clave_ac: str, zoom_level: int
         resampling=Resampling.bilinear,
     )
     arr_4326[arr_4326 < MIN_TERRESTRIAL_ELEV_M] = -9999.0
+    del crop_3857  # liberar matriz 3857 antes de recortar en 4326
 
-    # 5. Recorte final nítido en EPSG:4326 al límite oficial del acuífero y guardado comprimido
-    with rasterio.MemoryFile() as mem_4326:
-        with mem_4326.open(
-            driver="GTiff",
-            height=dst_h,
-            width=dst_w,
-            count=1,
-            dtype="float32",
-            crs="EPSG:4326",
-            transform=dst_transform,
-            nodata=-9999.0,
-        ) as ds_4326:
-            ds_4326.write(arr_4326, 1)
-            out_img, out_trans = rasterio.mask.mask(
-                ds_4326,
-                [geom_acuifero.__geo_interface__],
-                crop=True,
-                nodata=-9999.0,
-            )
-            meta = ds_4326.meta.copy()
+    # 5. Recorte final nítido en EPSG:4326 al límite oficial del acuífero sin MemoryFile extra
+    win_4326_raw = window_from_bounds(*geom_acuifero.bounds, transform=dst_transform)
+    r0_4326 = max(0, int(math.floor(win_4326_raw.row_off)))
+    c0_4326 = max(0, int(math.floor(win_4326_raw.col_off)))
+    r1_4326 = min(dst_h, int(math.ceil(win_4326_raw.row_off + win_4326_raw.height)))
+    c1_4326 = min(dst_w, int(math.ceil(win_4326_raw.col_off + win_4326_raw.width)))
+    if r1_4326 <= r0_4326 or c1_4326 <= c0_4326:
+        r0_4326, c0_4326, r1_4326, c1_4326 = 0, 0, dst_h, dst_w
+    win_4326 = Window(c0_4326, r0_4326, c1_4326 - c0_4326, r1_4326 - r0_4326)
+    out_trans = window_transform(win_4326, dst_transform)
+    out_2d = arr_4326[r0_4326:r1_4326, c0_4326:c1_4326].copy()
+
+    del arr_4326  # liberar matriz completa antes de enmascarar y escribir a disco
+
+    dentro_4326 = geometry_mask(
+        [geom_acuifero.__geo_interface__],
+        out_shape=out_2d.shape,
+        transform=out_trans,
+        invert=True,
+    )
+    out_2d[~dentro_4326] = -9999.0
 
     # Asegurar que si un acuífero costero quedó con todos los píxeles filtrados por error de costa, al menos no colapse
-    valid_check = (out_img[0] != -9999.0) & (~np.isnan(out_img[0]))
+    valid_check = (out_2d != -9999.0) & (~np.isnan(out_2d))
     if not np.any(valid_check):
-        from rasterio.features import geometry_mask
+        out_2d = np.where(dentro_4326, 0.0, -9999.0).astype(np.float32)
+    del dentro_4326
 
-        dentro_mask = geometry_mask(
-            [geom_acuifero.__geo_interface__],
-            out_shape=out_img[0].shape,
-            transform=out_trans,
-            invert=True,
-        )
-        out_img[0] = np.where(dentro_mask, 0.0, -9999.0).astype(np.float32)
-
-    meta.update({
-        "height": out_img.shape[1],
-        "width": out_img.shape[2],
+    meta = {
+        "driver": "GTiff",
+        "height": out_2d.shape[0],
+        "width": out_2d.shape[1],
+        "count": 1,
+        "dtype": "float32",
+        "crs": "EPSG:4326",
         "transform": out_trans,
         "nodata": -9999.0,
         "compress": "deflate",
         "predictor": 3,
-    })
+    }
     ruta_tmp = ruta_tif.with_suffix(f".tmp_{os.getpid()}_{threading.get_ident()}.tif")
     with rasterio.open(ruta_tmp, "w", **meta) as dst:
-        dst.write(out_img)
+        dst.write(out_2d, 1)
+    del out_2d
     os.replace(ruta_tmp, ruta_tif)
-    ruta_ok.write_text(DEM_CACHE_VERSION, encoding="utf-8")
+    if fallidas == 0:
+        ruta_ok.write_text(DEM_CACHE_VERSION, encoding="utf-8")
+        preservar = {ruta_tif.name, ruta_ok.name}
+    else:
+        # Exigir 100 % de teselas antes de sellar .ok para reintentar en la siguiente visita
+        try:
+            if ruta_ok.exists():
+                ruta_ok.unlink()
+        except OSError:
+            pass
+        preservar = {ruta_tif.name}
+    gc.collect()
+    limpiar_cache_disco_lru(carpeta_cache, max_mb=250.0, preservar_nombres=preservar)
     return ruta_tif
 
 
@@ -1004,21 +1113,28 @@ zoom_dem_efectivo = zoom_de_ruta(ruta_dem_local)
 res_dem_efectiva_m = resolucion_dem_m(zoom_dem_efectivo, centro_lat)
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+@st.cache_data(show_spinner=False, max_entries=3, ttl=3600)
 def analizar_dem_resumen(ruta_tif: str, mtime: float) -> dict:
-    """Calcula estadísticas exactas del DEM completo (sin submuestreo) y paso óptimo de curvas."""
+    """Calcula estadísticas exactas del DEM por bloques (baja RAM) y paso óptimo de curvas."""
     import rasterio
 
     with rasterio.open(ruta_tif) as src:
-        z = src.read(1)
         nodata = src.nodata
-        mask = (z != nodata) & (~np.isnan(z)) & (z >= MIN_TERRESTRIAL_ELEV_M)
-        if not np.any(mask):
-            vmin, vmax = 0.0, 100.0
-        else:
-            vals = z[mask]
-            vmin = float(np.min(vals))
-            vmax = float(np.max(vals))
+        vmin_acc = None
+        vmax_acc = None
+        for _, win in src.block_windows(1):
+            z_blk = src.read(1, window=win)
+            mask = (~np.isnan(z_blk)) & (z_blk >= MIN_TERRESTRIAL_ELEV_M)
+            if nodata is not None:
+                mask &= (z_blk != nodata)
+            if np.any(mask):
+                vals = z_blk[mask]
+                b_min = float(np.min(vals))
+                b_max = float(np.max(vals))
+                vmin_acc = b_min if vmin_acc is None else min(vmin_acc, b_min)
+                vmax_acc = b_max if vmax_acc is None else max(vmax_acc, b_max)
+
+        vmin, vmax = (0.0, 100.0) if vmin_acc is None else (vmin_acc, vmax_acc)
         desnivel = max(vmax - vmin, 1.0)
         if desnivel <= 60.0:
             intervalo_base = 5
@@ -1058,22 +1174,31 @@ def analizar_dem_resumen(ruta_tif: str, mtime: float) -> dict:
 dem_stats = analizar_dem_resumen(str(ruta_dem_local), dem_mtime)
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
-def generar_curvas_nivel_base_geojson(ruta_tif: str, intervalo_base: int = 25, mtime: float = 0.0) -> str:
+@st.cache_data(show_spinner=False, max_entries=3, ttl=3600)
+def _generar_curvas_nivel_base_cache(ruta_tif: str, intervalo_base: int = 25, mtime: float = 0.0) -> str:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import rasterio
+    from rasterio.enums import Resampling
 
     try:
         with rasterio.open(ruta_tif) as src:
-            z = src.read(1)
-            mask = (z != src.nodata) & (~np.isnan(z)) & (z >= MIN_TERRESTRIAL_ELEV_M)
-            if not np.any(mask):
+            h_full, w_full = src.height, src.width
+            escala_c = min(1.0, 400.0 / max(h_full, w_full))
+            target_h = min(h_full, max(2, int(round(h_full * escala_c))))
+            target_w = min(w_full, max(2, int(round(w_full * escala_c))))
+
+            z_sub_raw = src.read(1, out_shape=(target_h, target_w), resampling=Resampling.bilinear)
+            nodata = src.nodata
+            mask_sub = (~np.isnan(z_sub_raw)) & (z_sub_raw >= MIN_TERRESTRIAL_ELEV_M)
+            if nodata is not None:
+                mask_sub &= (z_sub_raw != nodata)
+            if not np.any(mask_sub):
                 return "{}"
 
-            vmin = float(np.min(z[mask]))
-            vmax = float(np.max(z[mask]))
+            vmin = float(np.min(z_sub_raw[mask_sub]))
+            vmax = float(np.max(z_sub_raw[mask_sub]))
             niveles = np.arange(
                 math.floor(vmin / intervalo_base) * intervalo_base,
                 math.ceil(vmax / intervalo_base) * intervalo_base + intervalo_base,
@@ -1082,17 +1207,10 @@ def generar_curvas_nivel_base_geojson(ruta_tif: str, intervalo_base: int = 25, m
             if len(niveles) == 0:
                 return "{}"
 
-            h_full, w_full = z.shape
-            escala_c = min(1.0, 400.0 / max(h_full, w_full))
-            target_h = min(h_full, max(2, int(round(h_full * escala_c))))
-            target_w = min(w_full, max(2, int(round(w_full * escala_c))))
-            row_idx = np.unique(np.round(np.linspace(0, h_full - 1, target_h)).astype(int))
-            col_idx = np.unique(np.round(np.linspace(0, w_full - 1, target_w)).astype(int))
-            z_sub = np.ma.masked_where(~mask[np.ix_(row_idx, col_idx)], z[np.ix_(row_idx, col_idx)])
-            # Coordenadas exactas del centro de cada píxel (estándar GDAL / ArcGIS / QGIS, 0 m estiramiento)
-            tr = src.transform
-            x_lin = tr.c + (col_idx + 0.5) * tr.a
-            y_lin = tr.f + (row_idx + 0.5) * tr.e
+            z_sub = np.ma.masked_where(~mask_sub, z_sub_raw)
+            tr = src.transform @ src.transform.scale(w_full / target_w, h_full / target_h)
+            x_lin = tr.c + (np.arange(target_w) + 0.5) * tr.a
+            y_lin = tr.f + (np.arange(target_h) + 0.5) * tr.e
 
             fig, ax = plt.subplots()
             cs = ax.contour(x_lin, y_lin, z_sub, levels=niveles)
@@ -1110,8 +1228,15 @@ def generar_curvas_nivel_base_geojson(ruta_tif: str, intervalo_base: int = 25, m
                             "properties": {"cota": cota_val},
                         })
             return _json_seguro(json.dumps({"type": "FeatureCollection", "features": features}))
-    except Exception:
+    except Exception as exc:
         logger.exception("Error generando curvas de nivel para %s", ruta_tif)
+        raise _OmitirCache(str(exc)) from exc
+
+
+def generar_curvas_nivel_base_geojson(ruta_tif: str, intervalo_base: int = 25, mtime: float = 0.0) -> str:
+    try:
+        return _generar_curvas_nivel_base_cache(ruta_tif, intervalo_base=intervalo_base, mtime=mtime)
+    except _OmitirCache:
         return "{}"
 
 
@@ -1124,8 +1249,32 @@ geojson_curvas_cota = generar_curvas_nivel_base_geojson(
 # =======================================================
 # 📂 7. CAPA VECTORIAL SGM (STREAMING PYARROW BAJA RAM + CACHÉ LIMPIO)
 # =======================================================
-def _recortar_parquet_streaming(ruta_pq: Path, geom_4326, batch_size: int = 4096) -> gpd.GeoDataFrame:
-    """Recorta un GeoParquet nacional pesado por lotes sin cargar todo el archivo a RAM."""
+def _row_groups_que_intersectan_bbox(pf: pq.ParquetFile, bounds_4) -> list | None:
+    """Usa estadísticas min/max de _bbox_* en el footer Parquet para omitir row groups fuera del área."""
+    names = pf.schema_arrow.names
+    req = ("_bbox_xmin", "_bbox_ymin", "_bbox_xmax", "_bbox_ymax")
+    if not all(c in names for c in req):
+        return None
+    i_x0, i_y0, i_x1, i_y1 = (names.index(c) for c in req)
+    qx0, qy0, qx1, qy1 = bounds_4
+    rgs = []
+    for rg_i in range(pf.num_row_groups):
+        rg_meta = pf.metadata.row_group(rg_i)
+        sx0 = rg_meta.column(i_x0).statistics
+        sy0 = rg_meta.column(i_y0).statistics
+        sx1 = rg_meta.column(i_x1).statistics
+        sy1 = rg_meta.column(i_y1).statistics
+        if not (sx0 and sy0 and sx1 and sy1 and sx0.has_min_max and sy0.has_min_max and sx1.has_min_max and sy1.has_min_max):
+            rgs.append(rg_i)
+            continue
+        if sx1.max < qx0 or sx0.min > qx1 or sy1.max < qy0 or sy0.min > qy1:
+            continue
+        rgs.append(rg_i)
+    return rgs
+
+
+def _recortar_parquet_streaming(ruta_pq: Path, geom_4326, batch_size: int = 4096, columns=None) -> gpd.GeoDataFrame:
+    """Recorta un GeoParquet nacional pesado usando poda de row groups (_bbox_*) y columnas."""
     pf = pq.ParquetFile(ruta_pq)
     crs_pq = "EPSG:4326"
     try:
@@ -1151,14 +1300,30 @@ def _recortar_parquet_streaming(ruta_pq: Path, geom_4326, batch_size: int = 4096
     except Exception:
         pass
 
-    shapely.prepare(geom_consulta)
+    rgs_validos = _row_groups_que_intersectan_bbox(pf, geom_consulta.bounds)
+    if rgs_validos is not None and not rgs_validos:
+        return gpd.GeoDataFrame()
+
+    esquema_cols = pf.schema_arrow.names
+    cols_bbox_internas = {"_bbox_xmin", "_bbox_ymin", "_bbox_xmax", "_bbox_ymax"}
+    if columns:
+        set_req = set(columns) | {"geometry"}
+        cols_leer = [c for c in esquema_cols if c in set_req and c not in cols_bbox_internas]
+    else:
+        cols_leer = [c for c in esquema_cols if c not in cols_bbox_internas]
+
+    geom_prep = shapely.from_wkb(shapely.to_wkb(geom_consulta))
+    shapely.prepare(geom_prep)
     partes = []
-    for batch in pf.iter_batches(batch_size=batch_size):
+    iter_kwargs = {"batch_size": batch_size, "columns": cols_leer}
+    if rgs_validos is not None:
+        iter_kwargs["row_groups"] = rgs_validos
+    for batch in pf.iter_batches(**iter_kwargs):
         b_df = batch.to_pandas()
         if "geometry" not in b_df.columns or b_df.empty:
             continue
         geoms = shapely.from_wkb(b_df["geometry"].to_numpy())
-        mask = shapely.intersects(geom_consulta, geoms)
+        mask = shapely.intersects(geom_prep, geoms)
         if np.any(mask):
             sub = b_df.loc[mask].copy()
             sub["geometry"] = geoms[mask]
@@ -1183,10 +1348,9 @@ def _tiene_mojibake(gdf: gpd.GeoDataFrame) -> bool:
     return False
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
-def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
-    carpeta_cache = DIRECTORIO_RAIZ / "data" / "cache_geologia"
-    carpeta_cache.mkdir(parents=True, exist_ok=True)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
+def _preparar_geologia_vectorial_cache(clave_ac: str, _geom_4326):
+    carpeta_cache = _resolver_carpeta_cache_escribible("cache_geologia", "conagua_cache_geologia")
     ruta_cache_parquet = carpeta_cache / f"GEO_SHP_{clave_ac}.parquet"
     ruta_cache_ver = carpeta_cache / f"GEO_SHP_{clave_ac}.ver"
 
@@ -1210,8 +1374,8 @@ def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
                 lito_col = "LITOLOGIA" if "LITOLOGIA" in gdf_cached.columns else None
                 roca_col = "ROCA" if "ROCA" in gdf_cached.columns else None
                 gdf_cached["COLOR_HEX"] = [
-                    resolver_color_oficial(c, l, r)
-                    for c, l, r in zip(
+                    resolver_color_oficial(c, lit, r)
+                    for c, lit, r in zip(
                         gdf_cached[col_sel],
                         gdf_cached[lito_col] if lito_col else [""] * len(gdf_cached),
                         gdf_cached[roca_col] if roca_col else [""] * len(gdf_cached),
@@ -1229,18 +1393,24 @@ def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
 
     # 2. Recorte en streaming desde data/geologia (nunca escanea Downloads)
     gdf_sgm = None
+    fallo_lectura = False
     carpeta_geo = DIRECTORIO_RAIZ / "data" / "geologia"
+    cols_lito = ("CLAVE_SGM", "CLAVE", "LITOLOGIA", "ROCA", "FORMACION", "PERIODO", "EDINICIO", "EDFINAL", "ERA", "geometry")
     if carpeta_geo.exists():
         for pq_p in sorted(carpeta_geo.glob("*.parquet")):
             nom_l = pq_p.name.lower()
             if any(k in nom_l for k in ("lito", "geo", "cnal")) and "estructura" not in nom_l:
                 try:
-                    recorte = _recortar_parquet_streaming(pq_p, _geom_4326, batch_size=4096)
+                    recorte = _recortar_parquet_streaming(pq_p, _geom_4326, batch_size=4096, columns=cols_lito)
                     if not recorte.empty:
                         gdf_sgm = recorte
                         break
                 except Exception:
+                    fallo_lectura = True
                     logger.exception("Error recortando %s", pq_p.name)
+
+    if fallo_lectura and gdf_sgm is None:
+        raise _OmitirCache("Fallo transitorio leyendo parquet litológico")
 
     if gdf_sgm is None or gdf_sgm.empty:
         return None, {}, "Ninguna"
@@ -1267,8 +1437,8 @@ def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
     lito_vals = gdf_sgm["LITOLOGIA"] if "LITOLOGIA" in gdf_sgm.columns else [""] * len(gdf_sgm)
     roca_vals = gdf_sgm["ROCA"] if "ROCA" in gdf_sgm.columns else [""] * len(gdf_sgm)
     colores_asignados = [
-        resolver_color_oficial(c, l, r)
-        for c, l, r in zip(gdf_sgm[col_sel], lito_vals, roca_vals)
+        resolver_color_oficial(c, lit, r)
+        for c, lit, r in zip(gdf_sgm[col_sel], lito_vals, roca_vals)
     ]
     gdf_sgm["COLOR_HEX"] = colores_asignados
     gdf_sgm["ETIQUETA_LITO"] = gdf_sgm[col_sel].astype(str).str.strip()
@@ -1280,17 +1450,34 @@ def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
         gdf_sgm.to_parquet(ruta_tmp_pq)
         os.replace(ruta_tmp_pq, ruta_cache_parquet)
         ruta_cache_ver.write_text(GEO_CACHE_VERSION, encoding="utf-8")
+        limpiar_cache_disco_lru(carpeta_cache, max_mb=150.0, preservar_nombres={ruta_cache_parquet.name, ruta_cache_ver.name})
     except Exception:
         logger.warning("No se pudo guardar caché de geología %s", ruta_cache_parquet)
 
     return gdf_sgm, dic_leyenda, col_sel
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
-def obtener_estructuras_50k(clave_ac: str, _geom_4326):
-    carpeta_cache = DIRECTORIO_RAIZ / "data" / "cache_geologia"
-    carpeta_cache.mkdir(parents=True, exist_ok=True)
+def preparar_geologia_vectorial(clave_ac: str, _geom_4326):
+    try:
+        return _preparar_geologia_vectorial_cache(clave_ac, _geom_4326)
+    except _OmitirCache:
+        return None, {}, "Ninguna"
+
+
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
+def _obtener_estructuras_50k_cache(clave_ac: str, _geom_4326):
+    carpeta_cache = _resolver_carpeta_cache_escribible("cache_geologia", "conagua_cache_geologia")
     ruta_cache_acuifero = carpeta_cache / f"ESTRUCTURAS_50K_{clave_ac}.parquet"
+    ruta_vacio_marker = carpeta_cache / f"ESTRUCTURAS_50K_{clave_ac}.empty"
+    ruta_nacional = DIRECTORIO_RAIZ / "data" / "geologia" / "Estructuras_Nacional_SGM.parquet"
+
+    if ruta_vacio_marker.exists() and not ruta_cache_acuifero.exists():
+        try:
+            if not ruta_nacional.exists() or ruta_vacio_marker.stat().st_mtime >= ruta_nacional.stat().st_mtime:
+                return None
+            ruta_vacio_marker.unlink()
+        except OSError:
+            pass
 
     if ruta_cache_acuifero.exists():
         try:
@@ -1301,10 +1488,10 @@ def obtener_estructuras_50k(clave_ac: str, _geom_4326):
         except Exception:
             pass
 
-    ruta_nacional = DIRECTORIO_RAIZ / "data" / "geologia" / "Estructuras_Nacional_SGM.parquet"
     if ruta_nacional.exists():
         try:
-            recorte = _recortar_parquet_streaming(ruta_nacional, _geom_4326, batch_size=16384)
+            cols_est = ("ESTRUCTURAS", "NOMBRE", "AZIMUTH", "INCLINACION", "OBJECTID", "geometry")
+            recorte = _recortar_parquet_streaming(ruta_nacional, _geom_4326, batch_size=16384, columns=cols_est)
             recorte = _extraer_geometrias_por_familia(recorte, "line")
             if recorte is not None and not recorte.empty:
                 for col in recorte.select_dtypes(include=["object", "string"]).columns:
@@ -1313,18 +1500,31 @@ def obtener_estructuras_50k(clave_ac: str, _geom_4326):
                 ruta_tmp = ruta_cache_acuifero.with_suffix(f".tmp_{os.getpid()}_{threading.get_ident()}.parquet")
                 recorte.to_parquet(ruta_tmp)
                 os.replace(ruta_tmp, ruta_cache_acuifero)
+                limpiar_cache_disco_lru(carpeta_cache, max_mb=150.0, preservar_nombres={ruta_cache_acuifero.name})
                 return recorte
-        except Exception:
+            try:
+                ruta_vacio_marker.write_text("empty", encoding="utf-8")
+            except OSError:
+                pass
+        except Exception as exc:
             logger.exception("Error recortando estructuras nacionales para %s", clave_ac)
+            raise _OmitirCache(str(exc)) from exc
 
     return None
+
+
+def obtener_estructuras_50k(clave_ac: str, _geom_4326):
+    try:
+        return _obtener_estructuras_50k_cache(clave_ac, _geom_4326)
+    except _OmitirCache:
+        return None
 
 
 gdf_geologia_recortada, dic_leyenda_rocas, col_litologica = preparar_geologia_vectorial(clave_actual, geom_ac)
 gdf_estructuras_50k = obtener_estructuras_50k(clave_actual, geom_ac)
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
 def _geologia_a_json(_gdf, clave: str, n_filas: int) -> str:
     cols_visor = [
         c
@@ -1351,12 +1551,12 @@ def _geologia_a_json(_gdf, clave: str, n_filas: int) -> str:
     return _json_seguro(gdf_visor.to_json())
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
 def _gdf_a_json_cache(_gdf, clave: str, capa: str, n_filas: int) -> str:
     return _json_seguro(_gdf.to_json())
 
 
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=3600)
 def _borde_a_json(clave: str, _geom) -> str:
     gdf_borde = gpd.GeoDataFrame(geometry=[_geom], crs="EPSG:4326")
     return _json_seguro(gdf_borde.to_json())
@@ -1375,10 +1575,11 @@ geojson_estructuras = (
 )
 
 def _enriquecer_pozos_con_cota_geotiff(lista_pozos: list, ruta_tif: Path) -> list:
-    """Extrae la cota exacta (interpolación bilineal) desde el GeoTIFF completo (equivalente a Extract Values to Points)."""
+    """Extrae la cota exacta por lectura en ventana 2x2 (interpolación bilineal) sin cargar el GeoTIFF completo."""
     if not lista_pozos or not ruta_tif or not ruta_tif.exists():
         return lista_pozos
     import rasterio
+    from rasterio.windows import Window
 
     enriquecidos = []
     try:
@@ -1387,14 +1588,11 @@ def _enriquecer_pozos_con_cota_geotiff(lista_pozos: list, ruta_tif: Path) -> lis
             inv_tr = ~tr
             h, w = src.height, src.width
             nodata = src.nodata
-            z_band = None  # lectura perezosa solo si algún pozo cae dentro del GeoTIFF
             for p in lista_pozos:
                 q = dict(p)
                 q["cota_geotiff"] = None
                 lon, lat = q["lon"], q["lat"]
                 if src.bounds.left <= lon <= src.bounds.right and src.bounds.bottom <= lat <= src.bounds.top:
-                    if z_band is None:
-                        z_band = src.read(1)
                     col_f, row_f = inv_tr * (lon, lat)
                     cf = col_f - 0.5
                     rf = row_f - 0.5
@@ -1404,11 +1602,14 @@ def _enriquecer_pozos_con_cota_geotiff(lista_pozos: list, ruta_tif: Path) -> lis
                         r0, c0 = int(math.floor(rf_c)), int(math.floor(cf_c))
                         r1, c1 = min(h - 1, r0 + 1), min(w - 1, c0 + 1)
                         fr, fc = rf_c - r0, cf_c - c0
+                        win = Window(c0, r0, (c1 - c0) + 1, (r1 - r0) + 1)
+                        patch = src.read(1, window=win)
+                        dr, dc = r1 - r0, c1 - c0
                         vecinos = [
-                            (float(z_band[r0, c0]), (1.0 - fr) * (1.0 - fc)),
-                            (float(z_band[r1, c0]), fr * (1.0 - fc)),
-                            (float(z_band[r0, c1]), (1.0 - fr) * fc),
-                            (float(z_band[r1, c1]), fr * fc),
+                            (float(patch[0, 0]), (1.0 - fr) * (1.0 - fc)),
+                            (float(patch[dr, 0]), fr * (1.0 - fc)),
+                            (float(patch[0, dc]), (1.0 - fr) * fc),
+                            (float(patch[dr, dc]), fr * fc),
                         ]
                         validos = [
                             (zv, wv)
@@ -1426,14 +1627,17 @@ def _enriquecer_pozos_con_cota_geotiff(lista_pozos: list, ruta_tif: Path) -> lis
     return enriquecidos
 
 
-# Filtrar pozos para el bloque 3D aislado y enriquecer con cota exacta del GeoTIFF completo
+# Filtrar pozos para el bloque 3D aislado usando contención espacial real en geom_ac
 todos_pozos_validos = _enriquecer_pozos_con_cota_geotiff(
-    _pozos_para_visor(st.session_state.get("lista_marcadores", [])),
+    _pozos_para_visor(st.session_state.get("lista_marcadores_mc", [])),
     ruta_dem_local,
 )
 b_l, b_b, b_r, b_t = dem_stats["bounds"]
+shapely.prepare(geom_ac)
 pozos_en_acuifero = [
-    p for p in todos_pozos_validos if (b_l <= p["lon"] <= b_r and b_b <= p["lat"] <= b_t)
+    p for p in todos_pozos_validos
+    if (b_l <= p["lon"] <= b_r and b_b <= p["lat"] <= b_t)
+    and shapely.covers(geom_ac, Point(p["lon"], p["lat"]))
 ]
 n_pozos_fuera = len(todos_pozos_validos) - len(pozos_en_acuifero)
 pozos_aislado_json = _json_seguro(json.dumps(pozos_en_acuifero))
@@ -1733,34 +1937,41 @@ with st.container(border=True):
 # =======================================================
 # 🌐 10. PREPARACIÓN CONDICIONAL DE LA MALLA THREE.JS (SOLO EN MODO AISLADO)
 # =======================================================
-@st.cache_data(show_spinner=False, max_entries=6, ttl=3600)
-def preparar_malla_terreno_threejs(ruta_tif: str, mtime: float = 0.0) -> str:
+@st.cache_data(show_spinner=False, max_entries=3, ttl=3600)
+def preparar_malla_terreno_threejs(
+    ruta_tif: str,
+    mtime: float = 0.0,
+    vmin_ref: float | None = None,
+    vmax_ref: float | None = None,
+) -> str:
     import rasterio
+    from rasterio.enums import Resampling
 
     with rasterio.open(ruta_tif) as src:
-        z = src.read(1)
-        nodata = src.nodata
-        mask_valida = (z != nodata) & (~np.isnan(z)) & (z >= MIN_TERRESTRIAL_ELEV_M)
-
-        h_full, w_full = z.shape
+        h_full, w_full = src.height, src.width
         escala_m = min(1.0, 220.0 / max(h_full, w_full))
         target_h = min(h_full, max(2, int(round(h_full * escala_m))))
         target_w = min(w_full, max(2, int(round(w_full * escala_m))))
-        row_idx = np.unique(np.round(np.linspace(0, h_full - 1, target_h)).astype(int))
-        col_idx = np.unique(np.round(np.linspace(0, w_full - 1, target_w)).astype(int))
-        z_sub = z[np.ix_(row_idx, col_idx)]
-        mask_sub = mask_valida[np.ix_(row_idx, col_idx)]
 
-        vmin = float(np.min(z[mask_valida])) if np.any(mask_valida) else 0.0
-        vmax = float(np.max(z[mask_valida])) if np.any(mask_valida) else 100.0
+        z_sub = src.read(1, out_shape=(target_h, target_w), resampling=Resampling.bilinear)
+        nodata = src.nodata
+        mask_sub = (~np.isnan(z_sub)) & (z_sub >= MIN_TERRESTRIAL_ELEV_M)
+        if nodata is not None:
+            mask_sub &= (z_sub != nodata)
+
+        if vmin_ref is not None and vmax_ref is not None:
+            vmin, vmax = float(vmin_ref), float(vmax_ref)
+        else:
+            vmin = float(np.min(z_sub[mask_sub])) if np.any(mask_sub) else 0.0
+            vmax = float(np.max(z_sub[mask_sub])) if np.any(mask_sub) else 100.0
         z_norm = np.where(mask_sub, np.round(z_sub - vmin, 2), -9999.0)
 
-        # Coordenadas exactas de centros de píxel extremos (estándar GDAL/ArcGIS/QGIS, 0 m desfase de ½ píxel)
-        tr = src.transform
-        lon_min_c = float(tr.c + (int(col_idx[0]) + 0.5) * tr.a)
-        lon_max_c = float(tr.c + (int(col_idx[-1]) + 0.5) * tr.a)
-        lat_max_c = float(tr.f + (int(row_idx[0]) + 0.5) * tr.e)
-        lat_min_c = float(tr.f + (int(row_idx[-1]) + 0.5) * tr.e)
+        # Coordenadas exactas de centros de píxel extremos del raster submuestreado
+        tr = src.transform @ src.transform.scale(w_full / target_w, h_full / target_h)
+        lon_min_c = float(tr.c + 0.5 * tr.a)
+        lon_max_c = float(tr.c + (target_w - 0.5) * tr.a)
+        lat_max_c = float(tr.f + 0.5 * tr.e)
+        lat_min_c = float(tr.f + (target_h - 0.5) * tr.e)
 
         lat_c = (lat_max_c + lat_min_c) / 2.0
         lon_c = (lon_min_c + lon_max_c) / 2.0
@@ -2169,15 +2380,8 @@ def construir_html_aislado(malla_json_str: str) -> str:
     document.getElementById('opt-res-4').text = `Ligero (~${{pxBase * 4}} m/celda)`;
 
     // Helper seguro contra inyección HTML en popups
-    function escapeHtml(val) {{
-        if (val === null || val === undefined) return '';
-        return String(val)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }}
+    {MAPLIBRE_JS_ESCAPE}
+    const escapeHtml = escHtml;
 
     function rumboCardinal8(deg) {{
         const rumbos = ['Norte', 'Noreste', 'Este', 'Sureste', 'Sur', 'Suroeste', 'Oeste', 'Noroeste'];
@@ -2651,12 +2855,30 @@ def construir_html_aislado(malla_json_str: str) -> str:
         return pesos > 0 ? (suma / pesos) : validos[0][0];
     }}
 
+    const _pozoGeomCabeza = new THREE.CylinderGeometry(2.2, 2.2, 2.2, 16);
+    const _pozoGeomAdeme = new THREE.CylinderGeometry(1.15, 1.15, 1.0, 14);
+    const _pozoGeomSat = new THREE.CylinderGeometry(1.22, 1.22, 1.0, 14);
+    const _pozoGeomAnillo = new THREE.CylinderGeometry(2.0, 2.0, 0.9, 16);
+    const _pozoMatSat = new THREE.MeshStandardMaterial({{ color: 0x0284c7, metalness: 0.15, roughness: 0.3 }});
+    const _pozoMatAnillo = new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0369a1, emissiveIntensity: 0.35 }});
+    const _pozoMatCache = new Map();
+
+    function _obtenerMatPozo(colHex, esAdeme) {{
+        const k = `${{colHex}}_${{esAdeme ? 'a' : 'c'}}`;
+        let mat = _pozoMatCache.get(k);
+        if (!mat) {{
+            mat = esAdeme
+                ? new THREE.MeshStandardMaterial({{ color: colHex, metalness: 0.25, roughness: 0.45 }})
+                : new THREE.MeshStandardMaterial({{ color: colHex, roughness: 0.35 }});
+            _pozoMatCache.set(k, mat);
+        }}
+        return mat;
+    }}
+
     function construirPozosSubterraneos() {{
         while (grupoPozos.children.length > 0) {{
             const obj = grupoPozos.children[0];
             grupoPozos.remove(obj);
-            if (obj.geometry) obj.geometry.dispose();
-            if (obj.material) obj.material.dispose();
         }}
         registrosPozos.length = 0;
 
@@ -2683,18 +2905,14 @@ def construir_html_aislado(malla_json_str: str) -> str:
 
             const uData = {{ ...p, cota_msnm: cotaMsnmReal, elev_piez: elevPiez, esPozo: true }};
 
-            // Brocal a nivel de terreno
-            const geomCabeza = new THREE.CylinderGeometry(2.2, 2.2, 2.2, 16);
-            const matCabeza = new THREE.MeshStandardMaterial({{ color: colHex, roughness: 0.35 }});
-            const cabeza = new THREE.Mesh(geomCabeza, matCabeza);
+            // Brocal a nivel de terreno (geometría y material compartidos)
+            const cabeza = new THREE.Mesh(_pozoGeomCabeza, _obtenerMatPozo(colHex, false));
             cabeza.rotation.x = Math.PI / 2;
             cabeza.userData = uData;
             grupoPozos.add(cabeza);
 
             // Ademe superior (zona no saturada o columna completa si no hay NE)
-            const geomAdeme = new THREE.CylinderGeometry(1.15, 1.15, 1.0, 14);
-            const matAdeme = new THREE.MeshStandardMaterial({{ color: colHex, metalness: 0.25, roughness: 0.45 }});
-            const ademe = new THREE.Mesh(geomAdeme, matAdeme);
+            const ademe = new THREE.Mesh(_pozoGeomAdeme, _obtenerMatPozo(colHex, true));
             ademe.rotation.x = Math.PI / 2;
             ademe.userData = uData;
             grupoPozos.add(ademe);
@@ -2703,16 +2921,12 @@ def construir_html_aislado(malla_json_str: str) -> str:
             let ademeSat = null;
             let anilloNe = null;
             if (neMetros !== null && neMetros < profMetros) {{
-                const geomSat = new THREE.CylinderGeometry(1.22, 1.22, 1.0, 14);
-                const matSat = new THREE.MeshStandardMaterial({{ color: 0x0284c7, metalness: 0.15, roughness: 0.3 }});
-                ademeSat = new THREE.Mesh(geomSat, matSat);
+                ademeSat = new THREE.Mesh(_pozoGeomSat, _pozoMatSat);
                 ademeSat.rotation.x = Math.PI / 2;
                 ademeSat.userData = uData;
                 grupoPozos.add(ademeSat);
 
-                const geomAn = new THREE.CylinderGeometry(2.0, 2.0, 0.9, 16);
-                const matAn = new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0369a1, emissiveIntensity: 0.35 }});
-                anilloNe = new THREE.Mesh(geomAn, matAn);
+                anilloNe = new THREE.Mesh(_pozoGeomAnillo, _pozoMatAnillo);
                 anilloNe.rotation.x = Math.PI / 2;
                 anilloNe.userData = uData;
                 grupoPozos.add(anilloNe);
@@ -2999,26 +3213,92 @@ def construir_html_aislado(malla_json_str: str) -> str:
     function toggleBorde() {{ redibujarTexturaCompleta(); }}
     function togglePozos(visible) {{ grupoPozos.visible = visible; marcarRender(); }}
 
-    const iconExp = `<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>`;
-    const iconCmp = `<path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/>`;
+    const iconExp = 'M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3';
+    const iconCmp = 'M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3';
 
-    function toggleFullscreen() {{
-        if (!document.fullscreenElement) {{
-            document.documentElement.requestFullscreen().catch(() => {{}});
-        }} else if (document.exitFullscreen) {{
-            document.exitFullscreen();
-        }}
-    }}
-
-    document.addEventListener('fullscreenchange', () => {{
+    let cssFsAislado = false;
+    let savedFrameCssAislado = null;
+    let savedBodyCssAislado = null;
+    const _getFrameAislado = () => {{ try {{ return window.frameElement || null; }} catch (e) {{ return null; }} }};
+    function _syncFsAisladoUI(activo) {{
         const svgPath = document.querySelector('#fs-svg path');
-        if (svgPath) svgPath.setAttribute('d', document.fullscreenElement ? iconCmp : iconExp);
+        const btnFs = document.getElementById('btn-fs');
+        if (svgPath) svgPath.setAttribute('d', activo ? iconCmp : iconExp);
+        if (btnFs) btnFs.title = activo ? 'Salir de Pantalla Completa (Esc)' : 'Pantalla Completa';
         setTimeout(() => {{
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
             marcarRender();
         }}, 200);
+    }}
+    function _setCssFsAislado(activar) {{
+        const frameEl = _getFrameAislado();
+        if (activar) {{
+            if (frameEl) {{
+                if (savedFrameCssAislado === null) savedFrameCssAislado = frameEl.style.cssText || '';
+                frameEl.style.cssText = (savedFrameCssAislado ? savedFrameCssAislado + ';' : '') +
+                    'position:fixed !important; inset:0px !important; width:100vw !important; height:100vh !important; max-width:100vw !important; z-index:999999 !important; background:#ffffff !important; border:none !important; border-radius:0 !important;';
+            }} else {{
+                if (savedBodyCssAislado === null) savedBodyCssAislado = document.body.style.cssText || '';
+                document.body.style.cssText = (savedBodyCssAislado ? savedBodyCssAislado + ';' : '') +
+                    'position:fixed !important; inset:0px !important; width:100vw !important; height:100vh !important; z-index:999999 !important;';
+            }}
+            cssFsAislado = true;
+            _syncFsAisladoUI(true);
+        }} else {{
+            if (frameEl && savedFrameCssAislado !== null) {{
+                frameEl.style.cssText = savedFrameCssAislado;
+                savedFrameCssAislado = null;
+            }}
+            if (savedBodyCssAislado !== null) {{
+                document.body.style.cssText = savedBodyCssAislado;
+                savedBodyCssAislado = null;
+            }}
+            cssFsAislado = false;
+            _syncFsAisladoUI(false);
+        }}
+    }}
+    function toggleFullscreen() {{
+        const frameEl = _getFrameAislado();
+        if (frameEl) {{
+            try {{
+                frameEl.setAttribute('allowfullscreen', '');
+                const cur = frameEl.getAttribute('allow') || '';
+                if (!cur.includes('fullscreen')) frameEl.setAttribute('allow', (cur ? cur + '; ' : '') + 'fullscreen');
+            }} catch (e) {{}}
+        }}
+        const natFs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (natFs || cssFsAislado) {{
+            if (cssFsAislado) _setCssFsAislado(false);
+            if (natFs) {{
+                const ex = document.exitFullscreen || document.webkitExitFullscreen;
+                if (ex) Promise.resolve(ex.call(document)).catch(() => _setCssFsAislado(false));
+            }}
+        }} else {{
+            const target = document.documentElement;
+            const req = target.requestFullscreen || target.webkitRequestFullscreen;
+            if (req) {{
+                try {{
+                    Promise.resolve(req.call(target)).catch(() => _setCssFsAislado(true));
+                }} catch (e) {{
+                    _setCssFsAislado(true);
+                }}
+            }} else {{
+                _setCssFsAislado(true);
+            }}
+        }}
+    }}
+
+    const _onNativeFsAislado = () => {{
+        const nat = !!(document.fullscreenElement || document.webkitFullscreenElement);
+        if (!nat && !cssFsAislado) _syncFsAisladoUI(false);
+        else if (nat) _syncFsAisladoUI(true);
+    }};
+    document.addEventListener('fullscreenchange', _onNativeFsAislado);
+    document.addEventListener('webkitfullscreenchange', _onNativeFsAislado);
+    window.addEventListener('keydown', (ev) => {{
+        if (ev.key === 'Escape' && cssFsAislado) _setCssFsAislado(false);
     }});
 
     // ===================================================
@@ -4056,6 +4336,8 @@ def construir_html_aislado(malla_json_str: str) -> str:
         canvas.addEventListener('mouseleave', ocultarHoverSeccion);
     }})();
 
+    const claveSeguraArch = String(acuifMeta.clave || '').replace(/[^A-Za-z0-9_.-]+/g, '_') || 'acuifero';
+
     function exportarPerfilPNG() {{
         if (!ultimoPerfilData) return;
         const off = document.createElement('canvas');
@@ -4063,7 +4345,7 @@ def construir_html_aislado(malla_json_str: str) -> str:
         off.height = 480;
         dibujarCanvasPerfil(ultimoPerfilData, off);
         const link = document.createElement('a');
-        link.download = 'Perfil_Geologico_AA_{clave_actual}.png';
+        link.download = `Perfil_Geologico_AA_${{claveSeguraArch}}.png`;
         link.href = off.toDataURL('image/png');
         link.click();
     }}
@@ -4083,7 +4365,7 @@ def construir_html_aislado(malla_json_str: str) -> str:
         }});
         const blob = new Blob(['\\uFEFF' + rowsCsv.join('\\n')], {{ type: 'text/csv;charset=utf-8;' }});
         const link = document.createElement('a');
-        link.download = 'Perfil_Geologico_AA_{clave_actual}.csv';
+        link.download = `Perfil_Geologico_AA_${{claveSeguraArch}}.csv`;
         link.href = URL.createObjectURL(blob);
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 2000);
@@ -4224,7 +4506,7 @@ def construir_html_aislado(malla_json_str: str) -> str:
         );
 
         const link = document.createElement('a');
-        link.download = 'Lamina_HD_Modelo_Conceptual_3D_{clave_actual}.png';
+        link.download = `Lamina_HD_Modelo_Conceptual_3D_${{claveSeguraArch}}.png`;
         link.href = off.toDataURL('image/png');
         link.click();
     }}
@@ -4235,7 +4517,7 @@ def construir_html_aislado(malla_json_str: str) -> str:
             return;
         }}
         const exportGroup = new THREE.Group();
-        exportGroup.name = 'Modelo_Conceptual_3D_{clave_actual}';
+        exportGroup.name = `Modelo_Conceptual_3D_${{claveSeguraArch}}`;
         // Conversión Z-up (GIS) -> Y-up (especificación Khronos glTF 2.0 §3.4) para importación exacta en Blender, ArcGIS Pro y Leapfrog
         exportGroup.rotation.x = -Math.PI / 2;
         if (meshAcuifero) exportGroup.add(meshAcuifero.clone());
@@ -4250,7 +4532,7 @@ def construir_html_aislado(malla_json_str: str) -> str:
             (gltf) => {{
                 const blob = new Blob([JSON.stringify(gltf)], {{ type: 'model/gltf+json' }});
                 const link = document.createElement('a');
-                link.download = 'Modelo_Conceptual_3D_{clave_actual}.gltf';
+                link.download = `Modelo_Conceptual_3D_${{claveSeguraArch}}.gltf`;
                 link.href = URL.createObjectURL(blob);
                 link.click();
                 setTimeout(() => URL.revokeObjectURL(link.href), 3000);
@@ -4303,9 +4585,7 @@ def construir_html_mapa() -> str:
     <meta charset="utf-8" />
     <title>Modelo Conceptual 3D SGM</title>
     <meta name="viewport" content="initial-scale=1,maximum-scale=1,user-scalable=no" />
-    <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
-    <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-    <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
+    {MAPLIBRE_CORE_ASSETS}
     <style>
         body {{ margin: 0; padding: 0; font-family: 'Segoe UI', Arial, sans-serif; }}
         #map {{ position: absolute; top: 0; bottom: 0; width: 100%; height: 100%; background: #e2e8f0; }}
@@ -4466,6 +4746,7 @@ def construir_html_mapa() -> str:
 </div>
 
 <script>
+    {MAPLIBRE_PMTILES_RESOLVER_JS}
     const dataGeologia = {geojson_geologia};
     const dataEstructuras = {geojson_estructuras};
     const dataBorde = {geojson_borde};
@@ -4473,7 +4754,7 @@ def construir_html_mapa() -> str:
     const dataPozos = {pozos_mapa_json};
     const leyendaSgm = {leyenda_sgm_json};
     const acuifMeta = {acuifero_meta_json};
-    const REPDA_PMTILES_URL = {repda_url_js};
+    const REPDA_PMTILES_URL = resolvePmtilesUrl({repda_url_js});
 
     if (typeof pmtiles !== 'undefined') {{
         const _pmtProto = new pmtiles.Protocol();
@@ -4497,15 +4778,8 @@ def construir_html_mapa() -> str:
 
     const bboxAcuifero = [[{minx}, {miny}], [{maxx}, {maxy}]];
 
-    function escapeHtml(val) {{
-        if (val === null || val === undefined) return '';
-        return String(val)
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;');
-    }}
+    {MAPLIBRE_JS_ESCAPE}
+    const escapeHtml = escHtml;
 
     function rumboCardinal8(deg) {{
         const rumbos = ['Norte', 'Noreste', 'Este', 'Sureste', 'Sur', 'Suroeste', 'Oeste', 'Noroeste'];
@@ -4528,9 +4802,6 @@ def construir_html_mapa() -> str:
         if (!s || up === 'NULL' || up === 'NONE' || up === 'NO APLICABLE' || up === 'NINGUNO') return 'S/D';
         return s;
     }}
-
-    const iconExpandSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`;
-    const iconCompressSVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>`;
 
     const map = new maplibregl.Map({{
         container: 'map',
@@ -4791,64 +5062,136 @@ def construir_html_mapa() -> str:
             'paint': {{ 'line-color': '#691C32', 'line-width': 3.5, 'line-dasharray': [3, 2] }}
         }});
 
-        // 5. Pozos en superficie (2D sobre terreno 3D)
+        // 5. Pozos en superficie (DOM para <= 200 pozos; capa WebGL GeoJSON para conjuntos grandes e inclusión en HD)
         if (dataPozos && dataPozos.length > 0) {{
-            dataPozos.forEach(p => {{
-                const el = document.createElement('div');
-                const tipo = (p.tipo || '').toLowerCase();
-                let color = p.color_hex;
-                if (!color) {{
-                    color = (tipo.includes('requerid') || tipo.includes('nuevo') || tipo.includes('propuest')) ? '#9F2241' : '#008a3b';
-                }}
-                el.style.width = '14px';
-                el.style.height = '14px';
-                el.style.borderRadius = tipo.includes('tanque') ? '3px' : '50%';
-                el.style.backgroundColor = color;
-                el.style.border = '2px solid #ffffff';
-                el.style.boxShadow = '0 2px 6px rgba(0,0,0,0.5)';
-                el.style.cursor = 'pointer';
-
-                const latNum = parseFloat(p.lat);
-                const lonNum = parseFloat(p.lon);
-                const profTxt = (p.profundidad && p.profundidad > 0) ? (p.profundidad + ' m') : 'Sin dato';
-
-                const popupPozo = new maplibregl.Popup({{ offset: 12, maxWidth: '300px' }});
-                popupPozo.on('open', () => {{
-                    if (popupActivo && popupActivo !== popupPozo) popupActivo.remove();
-                    popupActivo = popupPozo;
-                    const elevP = (p.cota_geotiff !== null && p.cota_geotiff !== undefined)
-                        ? p.cota_geotiff
-                        : obtenerCotaRealMsnm([lonNum, latNum]);
-                    const elevTxt = elevP !== null
-                        ? ((p.cota_geotiff !== null && p.cota_geotiff !== undefined) ? elevP.toFixed(1) + ' msnm (DEM)' : Math.round(elevP) + ' msnm')
-                        : 'S/D';
-                    const neVal = (p.nivel_estatico !== null && p.nivel_estatico !== undefined) ? parseFloat(p.nivel_estatico) : null;
-                    const neRow = neVal !== null
-                        ? `<b>Nivel Estático:</b> <span style="color:#0284c7; font-weight:bold;">${{neVal}} m</span><br>`
-                          + (elevP !== null ? `<b>Elev. Piezométrica:</b> <span style="color:#0369a1; font-weight:bold;">${{(elevP - neVal).toFixed(1)}} msnm</span><br>` : '')
-                        : '';
-                    popupPozo.setHTML(`
-                        <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:160px;">
-                            <div style="display:flex; align-items:center; gap:6px; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
-                                <span style="color:#691C32; font-size:14px;">📍</span>
-                                <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escapeHtml(p.nombre || 'Pozo')}}</h4>
-                            </div>
-                            <b>Tipo:</b> ${{escapeHtml(p.tipo || 'Infraestructura')}}<br>
-                            <b>Profundidad:</b> <span style="color:#691C32; font-weight:bold;">${{profTxt}}</span><br>
-                            ${{neRow}}
-                            <b>Cota Terreno:</b> <span style="color:#008A3B; font-weight:bold;">${{elevTxt}}</span><br>
-                            <span style="color:#64748B; font-size:10px;">Coords: ${{latNum.toFixed(4)}}°, ${{lonNum.toFixed(4)}}°</span>
-                        </div>
-                    `);
+            if (dataPozos.length > 200) {{
+                const featuresPozos = dataPozos.map(p => {{
+                    const tipo = (p.tipo || '').toLowerCase();
+                    const color = p.color_hex || ((tipo.includes('requerid') || tipo.includes('nuevo') || tipo.includes('propuest')) ? '#9F2241' : '#008a3b');
+                    return {{
+                        type: 'Feature',
+                        geometry: {{ type: 'Point', coordinates: [parseFloat(p.lon), parseFloat(p.lat)] }},
+                        properties: {{
+                            nombre: p.nombre || 'Pozo',
+                            tipo: p.tipo || 'Infraestructura',
+                            profundidad: p.profundidad ?? null,
+                            nivel_estatico: p.nivel_estatico ?? null,
+                            cota_geotiff: p.cota_geotiff ?? null,
+                            color: color
+                        }}
+                    }};
                 }});
+                map.addSource('pozos-src', {{
+                    type: 'geojson',
+                    data: {{ type: 'FeatureCollection', features: featuresPozos }}
+                }});
+                map.addLayer({{
+                    id: 'pozos-circle-layer',
+                    type: 'circle',
+                    source: 'pozos-src',
+                    paint: {{
+                        'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 3, 12, 6.5],
+                        'circle-color': ['get', 'color'],
+                        'circle-stroke-width': 1.5,
+                        'circle-stroke-color': '#ffffff'
+                    }}
+                }});
+                map.on('mouseenter', 'pozos-circle-layer', () => {{ map.getCanvas().style.cursor = 'pointer'; }});
+                map.on('mouseleave', 'pozos-circle-layer', () => {{ map.getCanvas().style.cursor = ''; }});
+                map.on('click', 'pozos-circle-layer', (e) => {{
+                    if (!e.features || !e.features.length) return;
+                    clickConsumido = true;
+                    setTimeout(() => {{ clickConsumido = false; }}, 200);
+                    const props = e.features[0].properties || {{}};
+                    const coords = e.features[0].geometry.coordinates;
+                    const lonNum = parseFloat(coords[0]);
+                    const latNum = parseFloat(coords[1]);
+                    const elevP = (props.cota_geotiff !== null && props.cota_geotiff !== undefined && props.cota_geotiff !== 'null')
+                        ? parseFloat(props.cota_geotiff)
+                        : obtenerCotaRealMsnm([lonNum, latNum]);
+                    const elevTxt = elevP !== null && !Number.isNaN(elevP) ? elevP.toFixed(1) + ' msnm' : 'S/D';
+                    const profTxt = (props.profundidad && parseFloat(props.profundidad) > 0) ? (props.profundidad + ' m') : 'Sin dato';
+                    const neVal = (props.nivel_estatico !== null && props.nivel_estatico !== undefined && props.nivel_estatico !== 'null') ? parseFloat(props.nivel_estatico) : null;
+                    const neRow = neVal !== null && !Number.isNaN(neVal)
+                        ? `<b>Nivel Estático:</b> <span style="color:#0284c7; font-weight:bold;">${{neVal}} m</span><br>`
+                          + (elevP !== null && !Number.isNaN(elevP) ? `<b>Elev. Piezométrica:</b> <span style="color:#0369a1; font-weight:bold;">${{(elevP - neVal).toFixed(1)}} msnm</span><br>` : '')
+                        : '';
+                    if (popupActivo) popupActivo.remove();
+                    popupActivo = new maplibregl.Popup({{ offset: 12, maxWidth: '300px' }})
+                        .setLngLat([lonNum, latNum])
+                        .setHTML(`
+                            <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:160px;">
+                                <div style="display:flex; align-items:center; gap:6px; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
+                                    <span style="color:#691C32; font-size:14px;">📍</span>
+                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escapeHtml(props.nombre || 'Pozo')}}</h4>
+                                </div>
+                                <b>Tipo:</b> ${{escapeHtml(props.tipo || 'Infraestructura')}}<br>
+                                <b>Profundidad:</b> <span style="color:#691C32; font-weight:bold;">${{profTxt}}</span><br>
+                                ${{neRow}}
+                                <b>Cota Terreno:</b> <span style="color:#008A3B; font-weight:bold;">${{elevTxt}}</span><br>
+                                <span style="color:#64748B; font-size:10px;">Coords: ${{latNum.toFixed(4)}}°, ${{lonNum.toFixed(4)}}°</span>
+                            </div>
+                        `)
+                        .addTo(map);
+                }});
+            }} else {{
+                dataPozos.forEach(p => {{
+                    const el = document.createElement('div');
+                    const tipo = (p.tipo || '').toLowerCase();
+                    let color = p.color_hex;
+                    if (!color) {{
+                        color = (tipo.includes('requerid') || tipo.includes('nuevo') || tipo.includes('propuest')) ? '#9F2241' : '#008a3b';
+                    }}
+                    el.style.width = '14px';
+                    el.style.height = '14px';
+                    el.style.borderRadius = tipo.includes('tanque') ? '3px' : '50%';
+                    el.style.backgroundColor = color;
+                    el.style.border = '2px solid #ffffff';
+                    el.style.boxShadow = '0 2px 6px rgba(0,0,0,0.5)';
+                    el.style.cursor = 'pointer';
 
-                new maplibregl.Marker({{ element: el }})
-                    .setLngLat([lonNum, latNum])
-                    .setPopup(popupPozo)
-                    .addTo(map);
+                    const latNum = parseFloat(p.lat);
+                    const lonNum = parseFloat(p.lon);
+                    const profTxt = (p.profundidad && p.profundidad > 0) ? (p.profundidad + ' m') : 'Sin dato';
 
-                marcadoresDOM.push(el);
-            }});
+                    const popupPozo = new maplibregl.Popup({{ offset: 12, maxWidth: '300px' }});
+                    popupPozo.on('open', () => {{
+                        if (popupActivo && popupActivo !== popupPozo) popupActivo.remove();
+                        popupActivo = popupPozo;
+                        const elevP = (p.cota_geotiff !== null && p.cota_geotiff !== undefined)
+                            ? p.cota_geotiff
+                            : obtenerCotaRealMsnm([lonNum, latNum]);
+                        const elevTxt = elevP !== null
+                            ? ((p.cota_geotiff !== null && p.cota_geotiff !== undefined) ? elevP.toFixed(1) + ' msnm (DEM)' : Math.round(elevP) + ' msnm')
+                            : 'S/D';
+                        const neVal = (p.nivel_estatico !== null && p.nivel_estatico !== undefined) ? parseFloat(p.nivel_estatico) : null;
+                        const neRow = neVal !== null
+                            ? `<b>Nivel Estático:</b> <span style="color:#0284c7; font-weight:bold;">${{neVal}} m</span><br>`
+                              + (elevP !== null ? `<b>Elev. Piezométrica:</b> <span style="color:#0369a1; font-weight:bold;">${{(elevP - neVal).toFixed(1)}} msnm</span><br>` : '')
+                            : '';
+                        popupPozo.setHTML(`
+                            <div style="font-family:'Segoe UI',sans-serif; font-size:11.5px; line-height:1.5; min-width:160px;">
+                                <div style="display:flex; align-items:center; gap:6px; border-bottom:1.5px solid #E2E8F0; padding-bottom:4px; margin-bottom:6px;">
+                                    <span style="color:#691C32; font-size:14px;">📍</span>
+                                    <h4 style="margin:0; color:#691C32; font-size:13px; font-weight:700;">${{escapeHtml(p.nombre || 'Pozo')}}</h4>
+                                </div>
+                                <b>Tipo:</b> ${{escapeHtml(p.tipo || 'Infraestructura')}}<br>
+                                <b>Profundidad:</b> <span style="color:#691C32; font-weight:bold;">${{profTxt}}</span><br>
+                                ${{neRow}}
+                                <b>Cota Terreno:</b> <span style="color:#008A3B; font-weight:bold;">${{elevTxt}}</span><br>
+                                <span style="color:#64748B; font-size:10px;">Coords: ${{latNum.toFixed(4)}}°, ${{lonNum.toFixed(4)}}°</span>
+                            </div>
+                        `);
+                    }});
+
+                    new maplibregl.Marker({{ element: el }})
+                        .setLngLat([lonNum, latNum])
+                        .setPopup(popupPozo)
+                        .addTo(map);
+
+                    marcadoresDOM.push(el);
+                }});
+            }}
         }}
     }});
 
@@ -4884,6 +5227,9 @@ def construir_html_mapa() -> str:
 
     function toggleVisibilidadPozos(visible) {{
         marcadoresDOM.forEach(el => {{ el.style.display = visible ? 'block' : 'none'; }});
+        if (map.getLayer('pozos-circle-layer')) {{
+            map.setLayoutProperty('pozos-circle-layer', 'visibility', visible ? 'visible' : 'none');
+        }}
     }}
 
     function cambiarEquidistanciaCotas(val) {{
@@ -4940,7 +5286,7 @@ def construir_html_mapa() -> str:
                 'hillshade-illumination-direction': azimut,
                 'hillshade-exaggeration': Number.isNaN(shade) ? 0.45 : shade
             }}
-        }}, map.getLayer('geologia-fill') ? 'geologia-fill' : undefined);
+        }}, ['curvas-cota-layer', 'geologia-fill', 'estructuras-layer', 'borde-line', 'pozos-circle-layer'].find(id => map.getLayer(id)));
 
         setTimeout(() => {{
             if (map.getSource(fuenteVieja)) {{
@@ -5165,10 +5511,10 @@ def construir_html_mapa() -> str:
         c.strokeStyle = '#475569'; c.lineWidth = 1.5; c.stroke();
         c.restore();
 
-        // Escala métrica exacta en el centro del mapa (lat, zoom) escalada al tamaño real de la lámina HD
+        // Escala métrica exacta en el centro del mapa (MapLibre usa base 512px -> 78271.516964 m/px en z=0)
         const cLat = map.getCenter().lat;
         const mapCssW = Math.max(srcCanvas.clientWidth || window.innerWidth, 1);
-        const mPerCssPx = (156543.03392 * Math.cos(cLat * Math.PI / 180.0)) / Math.pow(2, map.getZoom());
+        const mPerCssPx = (78271.516964 * Math.cos(cLat * Math.PI / 180.0)) / Math.pow(2, map.getZoom());
         const cssToPlateMap = dw / mapCssW;
         const plateMPerPx = mPerCssPx / Math.max(cssToPlateMap, 1e-6);
         const pasosMapM = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000];
@@ -5210,45 +5556,13 @@ def construir_html_mapa() -> str:
         );
 
         const link = document.createElement('a');
-        link.download = 'Lamina_HD_Regional_3D_{clave_actual}.png';
+        const claveSeguraReg = String(acuifMeta.clave || '').replace(/[^A-Za-z0-9_.-]+/g, '_') || 'acuifero';
+        link.download = `Lamina_HD_Regional_3D_${{claveSeguraReg}}.png`;
         link.href = off.toDataURL('image/png');
         link.click();
     }}
 
-    class FullscreenCustomControl {{
-        onAdd(mapInstance) {{
-            this._map = mapInstance;
-            this._container = document.createElement('div');
-            this._container.className = 'maplibregl-ctrl maplibregl-ctrl-group';
-
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.innerHTML = iconExpandSVG;
-            btn.title = 'Pantalla Completa';
-            btn.style.cssText = 'width:30px;height:30px;display:flex;align-items:center;justify-content:center;background:#ffffff;cursor:pointer;border:none;outline:none;';
-
-            btn.onclick = () => {{
-                if (!document.fullscreenElement) {{
-                    document.documentElement.requestFullscreen().catch(() => {{}});
-                }} else if (document.exitFullscreen) {{
-                    document.exitFullscreen();
-                }}
-            }};
-
-            document.addEventListener('fullscreenchange', () => {{
-                btn.innerHTML = document.fullscreenElement ? iconCompressSVG : iconExpandSVG;
-                btn.title = document.fullscreenElement ? 'Salir de Pantalla Completa' : 'Pantalla Completa';
-                setTimeout(() => {{ mapInstance.resize(); }}, 200);
-            }});
-
-            this._container.appendChild(btn);
-            return this._container;
-        }}
-        onRemove() {{
-            this._container.parentNode.removeChild(this._container);
-            this._map = undefined;
-        }}
-    }}
+    {MAPLIBRE_FULLSCREEN_CTRL_JS}
     map.addControl(new FullscreenCustomControl(), 'top-right');
     map.addControl(new maplibregl.NavigationControl({{ showCompass: true, showZoom: true, visualizePitch: true }}), 'top-right');
     map.addControl(new maplibregl.ScaleControl({{ maxWidth: 120, unit: 'metric' }}), 'bottom-left');
@@ -5262,7 +5576,12 @@ def construir_html_mapa() -> str:
 # 🖥️ 12. RENDERIZADO CONDICIONAL DEL MOTOR SELECCIONADO
 # =======================================================
 if "Aislado" in modo_visualizacion:
-    malla_json = preparar_malla_terreno_threejs(str(ruta_dem_local), mtime=dem_mtime)
+    malla_json = preparar_malla_terreno_threejs(
+        str(ruta_dem_local),
+        mtime=dem_mtime,
+        vmin_ref=dem_stats["vmin"],
+        vmax_ref=dem_stats["vmax"],
+    )
     _render_html_visor(construir_html_aislado(malla_json), height=760)
 else:
     _render_html_visor(construir_html_mapa(), height=760)
@@ -5302,7 +5621,7 @@ st.caption(
 # =======================================================
 # 📊 14. ANÁLISIS CUANTITATIVO SGM (ÁREAS EPSG:6372 + ROSETA ESTRUCTURAL)
 # =======================================================
-@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
+@st.cache_data(show_spinner=False, max_entries=3, ttl=3600)
 def calcular_analisis_cuantitativo_sgm(clave_ac: str, _gdf_lito, _gdf_est, n_lito: int, n_est: int) -> dict:
     """Calcula áreas exactas por unidad litológica (EPSG:6372) y roseta bidireccional de estructuras."""
     res = {
@@ -5476,8 +5795,8 @@ if (gdf_geologia_recortada is not None and not gdf_geologia_recortada.empty) or 
                         textposition="outside",
                         cliponaxis=False,
                         hovertext=[
-                            f"{c} · {l} ({r})<br>{a:,.2f} km² ({p:.2f}%)"
-                            for c, l, r, a, p in zip(
+                            f"{c} · {lit} ({r})<br>{a:,.2f} km² ({p:.2f}%)"
+                            for c, lit, r, a, p in zip(
                                 df_top["Clave_SGM"], df_top["Litologia"], df_top["Roca"], df_top["Area_km2"], df_top["Porcentaje"]
                             )
                         ],

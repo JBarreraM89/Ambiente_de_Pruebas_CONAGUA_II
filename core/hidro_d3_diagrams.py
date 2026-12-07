@@ -16,11 +16,10 @@ Funcionalidades de cada diagrama:
 ===============================================================================
 """
 
-import json
-import math
 import zlib
 import numpy as np
 import pandas as pd
+from core.maplibre_builder import dumps_seguro
 
 
 FACIES_PALETA_BASE = {
@@ -66,6 +65,12 @@ def obtener_color_facies(facies_str):
 
 
 _JS_FULLSCREEN_HELPER = """
+        function escHtml(v) {
+          return String(v ?? '').replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+          }[c]));
+        }
+
         let _cssFsActive = false;
         let _savedFrameCss = null;
         let _savedBodyCss = null;
@@ -175,6 +180,84 @@ _JS_FULLSCREEN_HELPER = """
 """
 
 
+_JS_SVG_DOWNLOAD_HELPER = """
+        function _descargarTextoBlob(contenido, mime, filename) {
+          const blob = new Blob([contenido], { type: mime });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
+        function _rasterizarSvgAPng(svgStr, cw, ch, scale, bgFill, pngFilename) {
+          const img = new Image();
+          const svgBlob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
+          const url = URL.createObjectURL(svgBlob);
+          img.onload = function() {
+            const canvas = document.createElement("canvas");
+            canvas.width = cw * scale;
+            canvas.height = ch * scale;
+            const ctx = canvas.getContext("2d");
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.scale(scale, scale);
+            ctx.fillStyle = bgFill || "#ffffff";
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(img, 0, 0, cw, ch);
+            URL.revokeObjectURL(url);
+            canvas.toBlob(function(blob) {
+              if (!blob) return;
+              const dlUrl = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = dlUrl;
+              a.download = pngFilename;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
+            }, "image/png");
+          };
+          img.src = url;
+        }
+"""
+
+
+def _build_svg_export_js(svg_id: str, svg_filename: str, png_filename: str, width_expr: str = "w", height_expr: str = "h") -> str:
+    """Genera descargarSVG() y descargarPNG() reutilizables para gráficos D3 con zoomGroup y lensGroup."""
+    return _JS_SVG_DOWNLOAD_HELPER + f"""
+        function _serializarSvgLimpio() {{
+          const prevTransform = zoomGroup.attr("transform");
+          const prevPtScale = zoomGroup.style("--pt-scale");
+          zoomGroup.attr("transform", null).style("--pt-scale", null);
+          lensGroup.style("display", "none");
+
+          const svgEl = document.getElementById("{svg_id}");
+          const serializer = new XMLSerializer();
+          let source = serializer.serializeToString(svgEl);
+          if (!source.includes("xmlns=")) {{
+            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
+          }}
+
+          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
+          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
+          return source;
+        }}
+
+        function descargarSVG() {{
+          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
+          _descargarTextoBlob(xmlHeader + _serializarSvgLimpio(), "image/svg+xml;charset=utf-8", "{svg_filename}");
+        }}
+
+        function descargarPNG() {{
+          _rasterizarSvgAPng(_serializarSvgLimpio(), {width_expr}, {height_expr}, 3.0, "#ffffff", "{png_filename}");
+        }}
+"""
+
+
 # =============================================================================
 # 1. DIAGRAMA TRILINEAL DE PIPER VECTORIAL D3.JS
 # =============================================================================
@@ -192,7 +275,7 @@ def generar_diagrama_piper_d3(df_procesado, muestra_aislada=None):
     """
     muestras_data = []
 
-    for idx, r in df_procesado.iterrows():
+    for idx, (_, r) in enumerate(df_procesado.iterrows()):
         if 'Apta_Piper' in df_procesado.columns and not r.get('Apta_Piper', True):
             continue
         if pd.isna(r.get('pct_Ca')) or pd.isna(r.get('pct_HCO3_CO3')):
@@ -221,8 +304,8 @@ def generar_diagrama_piper_d3(df_procesado, muestra_aislada=None):
             "color": color_pt
         })
 
-    muestras_json_str = json.dumps(muestras_data)
-    muestra_aislada_json = json.dumps(str(muestra_aislada) if muestra_aislada else "")
+    muestras_json_str = dumps_seguro(muestras_data)
+    muestra_aislada_json = dumps_seguro(str(muestra_aislada) if muestra_aislada else "")
 
     html_code = f"""
     <!DOCTYPE html>
@@ -715,12 +798,12 @@ def generar_diagrama_piper_d3(df_procesado, muestra_aislada=None):
               .attr("style", `fill: ${{m.color}} !important; stroke: ${{stroke_c}} !important; stroke-width: 1.8px !important;`);
 
             const tipHtml = `
-              <div style="font-weight:700; color:#691C32; margin-bottom:4px; font-size:12px;">🧪 ${{m.id}}</div>
-              <div style="color:#475569; font-size:11px; margin-bottom:6px;"><b>Fuente:</b> ${{m.fuente}}</div>
+              <div style="font-weight:700; color:#691C32; margin-bottom:4px; font-size:12px;">🧪 ${{escHtml(m.id)}}</div>
+              <div style="color:#475569; font-size:11px; margin-bottom:6px;"><b>Fuente:</b> ${{escHtml(m.fuente)}}</div>
               <div style="background:#f1f5f9; padding:5px 8px; border-radius:4px; margin-bottom:6px;">
-                <b>Facies:</b> <span style="color:${{m.color}}; font-weight:700;">${{m.facies}}</span><br>
-                <b>Cuadrante:</b> <span style="color:#0f172a; font-weight:600;">${{m.cuadrante}}</span><br>
-                <b>Error Balance (CBE):</b> ${{m.cbe >= 0 ? '+' : ''}}${{m.cbe.toFixed(2)}}% (${{m.cbe_calidad}})<br>
+                <b>Facies:</b> <span style="color:${{escHtml(m.color)}}; font-weight:700;">${{escHtml(m.facies)}}</span><br>
+                <b>Cuadrante:</b> <span style="color:#0f172a; font-weight:600;">${{escHtml(m.cuadrante)}}</span><br>
+                <b>Error Balance (CBE):</b> ${{m.cbe >= 0 ? '+' : ''}}${{m.cbe.toFixed(2)}}% (${{escHtml(m.cbe_calidad)}})<br>
                 <b>SDT:</b> ${{m.sdt > 0 ? m.sdt.toLocaleString() + ' mg/L' : 'N/D'}} | <b>CE:</b> ${{m.ce > 0 ? m.ce.toLocaleString() + ' µS/cm' : 'N/D'}}<br>
                 <b>Índice Revelle:</b> ${{m.revelle > 0 ? m.revelle.toFixed(2) : 'N/D'}}
               </div>
@@ -977,51 +1060,14 @@ def generar_diagrama_piper_d3(df_procesado, muestra_aislada=None):
           return source;
         }}
 
+{_JS_SVG_DOWNLOAD_HELPER}
         function descargarSVG() {{
-          const source = getCleanStandaloneSVG();
           const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{type: "image/svg+xml;charset=utf-8"}});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "Diagrama_Piper_Vectorial_CONAGUA.svg";
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          URL.revokeObjectURL(url);
+          _descargarTextoBlob(xmlHeader + getCleanStandaloneSVG(), "image/svg+xml;charset=utf-8", "Diagrama_Piper_Vectorial_CONAGUA.svg");
         }}
 
         function descargarPNG() {{
-          const source = getCleanStandaloneSVG();
-          const canvas = document.createElement("canvas");
-          const scale = 3.125;
-          canvas.width = w * scale;
-          canvas.height = h * scale;
-          const ctx = canvas.getContext("2d");
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = "high";
-
-          const img = new Image();
-          const svgBlob = new Blob([source], {{type: "image/svg+xml;charset=utf-8"}});
-          const url = URL.createObjectURL(svgBlob);
-
-          img.onload = function() {{
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            URL.revokeObjectURL(url);
-            canvas.toBlob(function(blob) {{
-              const dlUrl = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = dlUrl;
-              a.download = "Diagrama_Piper_300DPI_CONAGUA.png";
-              document.body.appendChild(a);
-              a.click();
-              document.body.removeChild(a);
-              URL.revokeObjectURL(dlUrl);
-            }}, "image/png");
-          }};
-          img.src = url;
+          _rasterizarSvgAPng(getCleanStandaloneSVG(), w, h, 3.125, "#ffffff", "Diagrama_Piper_300DPI_CONAGUA.png");
         }}
 {_JS_FULLSCREEN_HELPER}
       </script>
@@ -1103,7 +1149,7 @@ def generar_diagrama_stiff_d3(df_procesado, muestra_sel=None):
         </div>
         """
 
-    json_stiff = json.dumps(muestras_stiff)
+    json_stiff = dumps_seguro(muestras_stiff)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -1358,65 +1404,74 @@ def generar_diagrama_stiff_d3(df_procesado, muestra_sel=None):
           }});
         }});
 
-        function descargarStiffIndividualSVG(idx, sampleId) {{
+{_JS_SVG_DOWNLOAD_HELPER}
+        function _serializarStiffIndividual(idx) {{
           const svgEl = document.getElementById(`svg-stiff-${{idx}}`);
-          if (!svgEl) return;
+          if (!svgEl) return null;
           const serializer = new XMLSerializer();
           let source = serializer.serializeToString(svgEl);
           if (!source.includes("xmlns=")) {{
             source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
           }}
+          return source;
+        }}
+
+        function descargarStiffIndividualSVG(idx, sampleId) {{
+          const source = _serializarStiffIndividual(idx);
+          if (!source) return;
+          const safeSampleId = String(sampleId || 'muestra').replace(/[^A-Za-z0-9_.-]+/g, '_');
           const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `Stiff_${{sampleId}}_Vectorial.svg`;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          _descargarTextoBlob(xmlHeader + source, "image/svg+xml;charset=utf-8", `Stiff_${{safeSampleId}}_Vectorial.svg`);
         }}
 
         function descargarStiffIndividualPNG(idx, sampleId) {{
-          const svgEl = document.getElementById(`svg-stiff-${{idx}}`);
-          if (!svgEl) return;
+          const source = _serializarStiffIndividual(idx);
+          if (!source) return;
+          const safeSampleId = String(sampleId || 'muestra').replace(/[^A-Za-z0-9_.-]+/g, '_');
+          _rasterizarSvgAPng(source, 450, 190, 3.0, "#ffffff", `Stiff_${{safeSampleId}}_300DPI.png`);
+        }}
+
+        function _construirSvgMosaicoStiff() {{
+          const svgs = data.map((m, idx) => ({{ m, el: document.getElementById(`svg-stiff-${{idx}}`) }})).filter(x => !!x.el);
+          if (!svgs.length) return null;
+          const cols = Math.min(3, svgs.length);
+          const rows = Math.ceil(svgs.length / cols);
+          const cellW = 450, cellH = 225, pad = 16;
+          const totalW = cols * cellW + (cols + 1) * pad;
+          const totalH = rows * cellH + (rows + 1) * pad;
           const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-          const img = new Image();
-          const svgBlob = new Blob([source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(svgBlob);
-          img.onload = function() {{
-            const canvas = document.createElement("canvas");
-            const scale = 3.0;
-            canvas.width = 420 * scale;
-            canvas.height = 180 * scale;
-            const ctx = canvas.getContext("2d");
-            ctx.scale(scale, scale);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, 420, 180);
-            ctx.drawImage(img, 0, 0, 420, 180);
-            URL.revokeObjectURL(url);
-            const pngUrl = canvas.toDataURL("image/png");
-            const a = document.createElement("a");
-            a.href = pngUrl;
-            a.download = `Stiff_${{sampleId}}_300DPI.png`;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-          }};
-          img.src = url;
+          const partes = [
+            `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${{totalW}} ${{totalH}}" width="${{totalW}}" height="${{totalH}}">`,
+            `<rect width="${{totalW}}" height="${{totalH}}" fill="#f8fafc"/>`
+          ];
+          svgs.forEach((item, i) => {{
+            const c = i % cols, r = Math.floor(i / cols);
+            const x = pad + c * (cellW + pad), y = pad + r * (cellH + pad);
+            let inner = serializer.serializeToString(item.el)
+              .replace(/^<svg[^>]*>/, '')
+              .replace(/<\\/svg>\\s*$/, '');
+            const tituloSafe = escHtml(item.m?.id || `Muestra ${{i + 1}}`);
+            partes.push(`<g transform="translate(${{x}}, ${{y}})">`);
+            partes.push(`<rect width="${{cellW}}" height="${{cellH}}" rx="6" fill="#ffffff" stroke="#cbd5e1"/>`);
+            partes.push(`<text x="12" y="22" font-family="sans-serif" font-size="13" font-weight="700" fill="#691C32">${{tituloSafe}}</text>`);
+            partes.push(`<g transform="translate(0, 32)">${{inner}}</g>`);
+            partes.push(`</g>`);
+          }});
+          partes.push(`</svg>`);
+          return {{ svgStr: partes.join(""), width: totalW, height: totalH }};
         }}
 
         function descargarMosaicoSVG() {{
-          descargarStiffIndividualSVG(0, data[0]?.id || "Muestra");
+          const comp = _construirSvgMosaicoStiff();
+          if (!comp) return;
+          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
+          _descargarTextoBlob(xmlHeader + comp.svgStr, "image/svg+xml;charset=utf-8", "Mosaico_Diagramas_Stiff_Vectorial.svg");
         }}
 
         function descargarMosaicoPNG() {{
-          descargarStiffIndividualPNG(0, data[0]?.id || "Muestra");
+          const comp = _construirSvgMosaicoStiff();
+          if (!comp) return;
+          _rasterizarSvgAPng(comp.svgStr, comp.width, comp.height, 2.0, "#f8fafc", "Mosaico_Diagramas_Stiff_HD.png");
         }}
 {_JS_FULLSCREEN_HELPER}
       </script>
@@ -1439,7 +1494,7 @@ def generar_diagrama_schoeller_d3(df_procesado):
     muestras_data = []
     colores_paleta = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
 
-    for idx, r in df_procesado.iterrows():
+    for idx, (_, r) in enumerate(df_procesado.iterrows()):
         id_m = str(r.get('Muestra', f'M-{idx+1}'))
         color_pt = colores_paleta[idx % len(colores_paleta)]
 
@@ -1492,7 +1547,7 @@ def generar_diagrama_schoeller_d3(df_procesado):
         </div>
         """
 
-    json_str = json.dumps(muestras_data)
+    json_str = dumps_seguro(muestras_data)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -1690,7 +1745,7 @@ def generar_diagrama_schoeller_d3(df_procesado):
           path.on("mouseover", highlight).on("mouseout", unhighlight);
           dots.on("mouseover", (event, d) => {{
             highlight();
-            tooltip.html(`<b>${{m.id}}</b><br>${{d.label}}: ${{d.val.toFixed(2)}} meq/L<br>Facies: ${{m.facies}}`)
+            tooltip.html(`<b>${{escHtml(m.id)}}</b><br>${{escHtml(d.label)}}: ${{d.val.toFixed(2)}} meq/L<br>Facies: ${{escHtml(m.facies)}}`)
               ;
             const tNode = tooltip.node();
             const tW = tNode.offsetWidth || 180;
@@ -1820,72 +1875,7 @@ def generar_diagrama_schoeller_d3(df_procesado):
           }}
         }});
 
-        function descargarSVG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-schoeller");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url; a.download = "Diagrama_Schoeller_Vectorial.svg";
-          document.body.appendChild(a); a.click(); document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }}
-
-        function descargarPNG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-schoeller");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const img = new Image();
-          const svgBlob = new Blob([source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(svgBlob);
-          img.onload = function() {{
-            const canvas = document.createElement("canvas");
-            const scale = 3.0;
-            canvas.width = w * scale;
-            canvas.height = h * scale;
-            const ctx = canvas.getContext("2d");
-            ctx.scale(scale, scale);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, w, h);
-            ctx.drawImage(img, 0, 0, w, h);
-            URL.revokeObjectURL(url);
-
-            const pngUrl = canvas.toDataURL("image/png");
-            const a = document.createElement("a");
-            a.href = pngUrl;
-            a.download = "Diagrama_Schoeller_300DPI.png";
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-          }};
-          img.src = url;
-        }}
+{_build_svg_export_js("svg-schoeller", "Diagrama_Schoeller_Vectorial.svg", "Diagrama_Schoeller_300DPI.png", "w", "h")}
 {_JS_FULLSCREEN_HELPER}
       </script>
     </body>
@@ -1926,7 +1916,7 @@ def generar_diagrama_wilcox_d3(df_procesado):
     muestras = []
     colores = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
 
-    for idx, r in df_procesado.iterrows():
+    for idx, (_, r) in enumerate(df_procesado.iterrows()):
         id_m = str(r.get('Muestra', f'M-{idx+1}'))
         ce_v = r.get('CE_uS_cm')
         if pd.notna(ce_v):
@@ -1960,7 +1950,7 @@ def generar_diagrama_wilcox_d3(df_procesado):
         </div>
         """
 
-    json_str = json.dumps(muestras)
+    json_str = dumps_seguro(muestras)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -2070,7 +2060,6 @@ def generar_diagrama_wilcox_d3(df_procesado):
         const curveExc = d3.line().x(d => xScale(d)).y(d => yScale(Math.max(0, Math.min(100, 100.0 * Math.exp(-d / 2800.0)))));
         const curveBue = d3.line().x(d => xScale(d)).y(d => yScale(Math.max(0, Math.min(100, 85.0 * Math.exp(-d / 2000.0)))));
         const curvePer = d3.line().x(d => xScale(d)).y(d => yScale(Math.max(0, Math.min(100, 70.0 * Math.exp(-d / 1500.0)))));
-        const curveDud = d3.line().x(d => xScale(d)).y(d => yScale(Math.max(0, Math.min(100, 55.0 * Math.exp(-d / 1200.0)))));
 
         zoomGroup.append("path").datum(ceArr).attr("d", curveExc).attr("stroke", "#16a34a").attr("fill", "none").attr("class", "zone-boundary");
         zoomGroup.append("path").datum(ceArr).attr("d", curveBue).attr("stroke", "#2563eb").attr("fill", "none").attr("class", "zone-boundary");
@@ -2092,11 +2081,11 @@ def generar_diagrama_wilcox_d3(df_procesado):
             .attr("class", "dot")
             .on("mouseover", (event) => {{
               tooltip.html(`
-                <b>🌾 ${{m.id}}</b><br>
+                <b>🌾 ${{escHtml(m.id)}}</b><br>
                 <b>Conductividad:</b> ${{m.ce.toLocaleString()}} µS/cm<br>
                 <b>% Sodio Soluble:</b> ${{m.pct_na.toFixed(1)}}%<br>
                 <b>RAS:</b> ${{m.ras.toFixed(2)}}<br>
-                <b>Facies:</b> ${{m.facies}}
+                <b>Facies:</b> ${{escHtml(m.facies)}}
               `);
               const tNode = tooltip.node();
               const tW = tNode.offsetWidth || 220;
@@ -2217,72 +2206,7 @@ def generar_diagrama_wilcox_d3(df_procesado):
           }}
         }});
 
-        function descargarSVG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-wilcox");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url; a.download = "Diagrama_Wilcox_Vectorial.svg";
-          document.body.appendChild(a); a.click(); document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }}
-
-        function descargarPNG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-wilcox");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const img = new Image();
-          const svgBlob = new Blob([source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(svgBlob);
-          img.onload = function() {{
-            const canvas = document.createElement("canvas");
-            const scale = 3.0;
-            canvas.width = w * scale;
-            canvas.height = h * scale;
-            const ctx = canvas.getContext("2d");
-            ctx.scale(scale, scale);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, w, h);
-            ctx.drawImage(img, 0, 0, w, h);
-            URL.revokeObjectURL(url);
-
-            const pngUrl = canvas.toDataURL("image/png");
-            const a = document.createElement("a");
-            a.href = pngUrl;
-            a.download = "Diagrama_Wilcox_300DPI.png";
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-          }};
-          img.src = url;
-        }}
+{_build_svg_export_js("svg-wilcox", "Diagrama_Wilcox_Vectorial.svg", "Diagrama_Wilcox_300DPI.png", "w", "h")}
 {_JS_FULLSCREEN_HELPER}
       </script>
     </body>
@@ -2323,7 +2247,7 @@ def generar_diagrama_riverside_d3(df_procesado):
     muestras = []
     colores = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
 
-    for idx, r in df_procesado.iterrows():
+    for idx, (_, r) in enumerate(df_procesado.iterrows()):
         id_m = str(r.get('Muestra', f'M-{idx+1}'))
         ce_v = r.get('CE_uS_cm')
         if pd.notna(ce_v):
@@ -2355,7 +2279,7 @@ def generar_diagrama_riverside_d3(df_procesado):
         </div>
         """
 
-    json_str = json.dumps(muestras)
+    json_str = dumps_seguro(muestras)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -2498,11 +2422,11 @@ def generar_diagrama_riverside_d3(df_procesado):
             .attr("class", "dot")
             .on("mouseover", (event) => {{
               tooltip.html(`
-                <b>🌾 ${{m.id}}</b><br>
+                <b>🌾 ${{escHtml(m.id)}}</b><br>
                 <b>Conductividad:</b> ${{m.ce.toLocaleString()}} µS/cm<br>
                 <b>RAS:</b> ${{m.ras.toFixed(2)}}<br>
-                <b>Diagnóstico:</b> ${{m.clasif}}<br>
-                <b>Facies:</b> ${{m.facies}}
+                <b>Diagnóstico:</b> ${{escHtml(m.clasif)}}<br>
+                <b>Facies:</b> ${{escHtml(m.facies)}}
               `);
               const tNode = tooltip.node();
               const tW = tNode.offsetWidth || 220;
@@ -2623,72 +2547,7 @@ def generar_diagrama_riverside_d3(df_procesado):
           }}
         }});
 
-        function descargarSVG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-riverside");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url; a.download = "Diagrama_Riverside_Vectorial.svg";
-          document.body.appendChild(a); a.click(); document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }}
-
-        function descargarPNG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-riverside");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const img = new Image();
-          const svgBlob = new Blob([source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(svgBlob);
-          img.onload = function() {{
-            const canvas = document.createElement("canvas");
-            const scale = 3.0;
-            canvas.width = w * scale;
-            canvas.height = h * scale;
-            const ctx = canvas.getContext("2d");
-            ctx.scale(scale, scale);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, w, h);
-            ctx.drawImage(img, 0, 0, w, h);
-            URL.revokeObjectURL(url);
-
-            const pngUrl = canvas.toDataURL("image/png");
-            const a = document.createElement("a");
-            a.href = pngUrl;
-            a.download = "Diagrama_Riverside_300DPI.png";
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-          }};
-          img.src = url;
-        }}
+{_build_svg_export_js("svg-riverside", "Diagrama_Riverside_Vectorial.svg", "Diagrama_Riverside_300DPI.png", "w", "h")}
 {_JS_FULLSCREEN_HELPER}
       </script>
     </body>
@@ -2730,7 +2589,7 @@ def generar_diagrama_gibbs_d3(df_procesado):
     muestras = []
     colores = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
 
-    for idx, r in df_procesado.iterrows():
+    for idx, (_, r) in enumerate(df_procesado.iterrows()):
         id_m = str(r.get('Muestra', f'M-{idx+1}'))
         sdt_v = r.get('SDT_mg_L')
         if pd.isna(sdt_v) or float(sdt_v) <= 0:
@@ -2759,7 +2618,7 @@ def generar_diagrama_gibbs_d3(df_procesado):
         </div>
         """
 
-    json_str = json.dumps(muestras)
+    json_str = dumps_seguro(muestras)
 
     html_code = f"""
     <!DOCTYPE html>
@@ -2929,10 +2788,10 @@ def generar_diagrama_gibbs_d3(df_procesado):
                 .attr("class", "dot")
                 .on("mouseover", (event) => {{
                   tooltip.html(`
-                    <b>🧪 ${{m.id}}</b><br>
-                    <b>${{xLabel}}:</b> ${{xVal.toFixed(2)}}<br>
+                    <b>🧪 ${{escHtml(m.id)}}</b><br>
+                    <b>${{escHtml(xLabel)}}:</b> ${{xVal.toFixed(2)}}<br>
                     <b>SDT:</b> ${{m.sdt.toLocaleString()}} mg/L<br>
-                    <b>Facies:</b> ${{m.facies}}
+                    <b>Facies:</b> ${{escHtml(m.facies)}}
                   `);
                   const tNode = tooltip.node();
                   const tW = tNode.offsetWidth || 200;
@@ -3058,72 +2917,7 @@ def generar_diagrama_gibbs_d3(df_procesado):
           }}
         }});
 
-        function descargarSVG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-gibbs");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="no"?> ';
-          const blob = new Blob([xmlHeader + source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url; a.download = "Diagrama_Gibbs_Vectorial.svg";
-          document.body.appendChild(a); a.click(); document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }}
-
-        function descargarPNG() {{
-          const prevTransform = zoomGroup.attr("transform");
-          const prevPtScale = zoomGroup.style("--pt-scale");
-          zoomGroup.attr("transform", null).style("--pt-scale", null);
-          lensGroup.style("display", "none");
-
-          const svgEl = document.getElementById("svg-gibbs");
-          const serializer = new XMLSerializer();
-          let source = serializer.serializeToString(svgEl);
-          if (!source.includes("xmlns=")) {{
-            source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
-          }}
-
-          zoomGroup.attr("transform", prevTransform).style("--pt-scale", prevPtScale || null);
-          if (lupaActiva && lastMouseSVG) lensGroup.style("display", "block");
-
-          const img = new Image();
-          const svgBlob = new Blob([source], {{ type: "image/svg+xml;charset=utf-8" }});
-          const url = URL.createObjectURL(svgBlob);
-          img.onload = function() {{
-            const canvas = document.createElement("canvas");
-            const scale = 3.0;
-            canvas.width = totalW * scale;
-            canvas.height = h * scale;
-            const ctx = canvas.getContext("2d");
-            ctx.scale(scale, scale);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, totalW, h);
-            ctx.drawImage(img, 0, 0, totalW, h);
-            URL.revokeObjectURL(url);
-
-            const pngUrl = canvas.toDataURL("image/png");
-            const a = document.createElement("a");
-            a.href = pngUrl;
-            a.download = "Diagrama_Gibbs_300DPI.png";
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-          }};
-          img.src = url;
-        }}
+{_build_svg_export_js("svg-gibbs", "Diagrama_Gibbs_Vectorial.svg", "Diagrama_Gibbs_300DPI.png", "totalW", "h")}
 {_JS_FULLSCREEN_HELPER}
       </script>
     </body>

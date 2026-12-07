@@ -7,14 +7,22 @@ Geovisor Nacional de Vulnerabilidad de Acuíferos (Arquitectura Vector Tiles PMT
 - Exportación PNG por composición WebGL/Canvas sin errores CORS, pantalla completa estable y mallado limpio.
 """
 
+import base64
 import json
 import logging
 from pathlib import Path
 
 import streamlit as st
-import streamlit.components.v1 as components
 
-from core.data_loader import CARPETA_DATOS
+from core.data_loader import CARPETA_DATOS, DIRECTORIO_RAIZ
+from core.maplibre_builder import (
+    MAPLIBRE_CORE_CSS,
+    MAPLIBRE_CORE_JS,
+    MAPLIBRE_JS_ESCAPE,
+    MAPLIBRE_PMTILES_RESOLVER_JS,
+    dumps_seguro,
+    renderizar_html_iframe,
+)
 from core.pmtiles_server import obtener_url_pmtiles
 from utils.styles import banner_institucional, inyectar_css_oficial
 
@@ -23,7 +31,6 @@ logger = logging.getLogger(__name__)
 # ==========================================
 # 1. CONFIGURACIÓN GLOBAL DE PÁGINA
 # ==========================================
-st.set_page_config(layout="wide")
 inyectar_css_oficial()
 banner_institucional()
 
@@ -36,7 +43,8 @@ st.markdown("""
             padding-right: 0.5rem;
             max-width: 100%;
         }
-        iframe {
+        [data-testid="stMain"] [data-testid="stCustomComponentV1"] iframe,
+        [data-testid="stMain"] [data-testid="stIFrame"] iframe {
             width: 100%;
             height: 78vh !important;
             min-height: 540px;
@@ -67,11 +75,10 @@ CATALOGO_MAPAS = [
 
 
 def _json_seguro_html(obj):
-    texto = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-    return texto.replace("</", "<\\/").replace("<!--", "<\\!--")
+    return dumps_seguro(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-@st.cache_data(show_spinner="Cargando catálogo de acuíferos...")
+@st.cache_data(show_spinner="Cargando catálogo de acuíferos...", max_entries=2, ttl=3600)
 def cargar_indice_vulnerabilidad(ruta_str: str):
     ruta = Path(ruta_str)
     if not ruta.exists():
@@ -105,7 +112,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet" />
+    __MAPLIBRE_CORE_CSS__
     <style>
         html, body {
             margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden;
@@ -113,6 +120,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             background: #e9ecef;
         }
         #map { width: 100%; height: 100%; background-color: #e5e5e5; position: relative; }
+        #map.css-fullscreen-active { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; z-index: 999999 !important; }
 
         /* Badge de carga progresiva */
         .loading-pill {
@@ -476,16 +484,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 
-    <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
-    <script src="https://unpkg.com/pmtiles@2.11.0/dist/index.js"></script>
+    __MAPLIBRE_CORE_JS__
 
     <script>
+        __MAPLIBRE_JS_ESCAPE__
+        const escapeHtml = escHtml;
+        __PMTILES_RESOLVER_JS__
         // ==========================================
         // 1. CATÁLOGO DE CAPAS E ÍNDICE LIGERO
         // ==========================================
         const CATALOGO_MAPAS = __CATALOGO_MAPAS__;
         const INDICE_META = __INDICE_META__;
-        const REPDA_PMTILES_URL = __REPDA_PMTILES_URL__;
+        const REPDA_PMTILES_URL = resolvePmtilesUrl(__REPDA_PMTILES_URL__);
         const AQUIFER_INDEX = INDICE_META.acuiferos || {};
 
         const repdaUseColors = {
@@ -631,7 +641,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         const selectorMapasHtml = CATALOGO_MAPAS.length > 1
             ? `<div class="control-section"><label>Capa Temática:</label><div class="theme-switch" id="catalog-switch">${
-                CATALOGO_MAPAS.map((m, idx) => `<button class="theme-btn ${idx === 0 ? 'active' : ''}" data-map-id="${m.id}">${m.nombre}</button>`).join('')
+                CATALOGO_MAPAS.map((m, idx) => `<button class="theme-btn ${idx === 0 ? 'active' : ''}" data-map-id="${escHtml(m.id)}">${escHtml(m.nombre)}</button>`).join('')
               }</div></div>`
             : '';
 
@@ -695,7 +705,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         map.addControl(new CustomControl('print-ctrl-container', `<button id="btn-print" class="print-btn" title="Descargar lámina HD en PNG">${iconPrint}</button>`), 'bottom-right');
         map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-right');
-        map.addControl(new CustomControl('logo-ctrl-container', `<img class="custom-logo" src="https://raw.githubusercontent.com/Dchable16/geovisor_vulnerabilidad/main/logos/Logo_SSIG.png" crossorigin="anonymous">`), 'bottom-right');
+        const logoHtml = `__LOGO_SSIG_DATA_URI__`
+            ? `<img class="custom-logo" src="__LOGO_SSIG_DATA_URI__" alt="CONAGUA">`
+            : `<span style="font-size:11px;font-weight:700;color:#691C32;">CONAGUA · SSIG</span>`;
+        map.addControl(new CustomControl('logo-ctrl-container', logoHtml), 'bottom-right');
 
         const legendHtml = `
             <div class="legend" id="legend-container">
@@ -736,11 +749,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             return null;
         }
 
-        function escapeHtml(txt) {
-            const div = document.createElement('div');
-            div.textContent = txt == null ? '' : String(txt);
-            return div.innerHTML;
-        }
+        // Escapado HTML delegado a core.maplibre_builder (escHtml / escapeHtml)
 
         function showDockedInfo(aquiferKey, clickedPolyClass) {
             const panel = document.getElementById('docked-panel');
@@ -984,7 +993,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
             map.addSource('vuln-src', {
                 type: 'vector',
-                url: 'pmtiles://' + activeMapCfg.url,
+                url: 'pmtiles://' + resolvePmtilesUrl(activeMapCfg.url),
                 minzoom: 3,
                 maxzoom: 11,
                 promoteId: { [activeMapCfg.source_layer]: 'fid' }
@@ -1832,8 +1841,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     ctx.textAlign = 'left';
                 }
 
-                // 4. Barra de escala métrica precisa (considerando pixelRatio = 2 sobre ancho 1280px)
-                const metersPerPx = (156543.03392 * Math.cos(centerLat * Math.PI / 180)) / Math.pow(2, currentZoom) / 2;
+                // 4. Barra de escala métrica precisa (MapLibre usa mundo 512px -> 78271.516964 m/px en z=0, con pixelRatio = 2)
+                const metersPerPx = (78271.516964 * Math.cos(centerLat * Math.PI / 180)) / Math.pow(2, currentZoom) / 2;
                 const rawMeters = metersPerPx * 260;
                 const pasos = [500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000];
                 let niceM = pasos[0];
@@ -1961,7 +1970,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     offMap.on('load', () => {
                         offMap.addSource('vuln-src', {
                             type: 'vector',
-                            url: 'pmtiles://' + activeMapCfg.url,
+                            url: 'pmtiles://' + resolvePmtilesUrl(activeMapCfg.url),
                             minzoom: 3,
                             maxzoom: 11
                         });
@@ -2081,19 +2090,76 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 }
             };
 
-            // Pantalla completa sin resetear la vista actual
-            document.getElementById('fs-btn').onclick = function() {
-                if (!document.fullscreenElement) {
-                    const req = document.documentElement.requestFullscreen();
-                    if (req && typeof req.catch === 'function') req.catch(() => {});
+            // Pantalla completa sin resetear la vista actual (con respaldo CSS en iframe y frameElement)
+            let cssFsActivo = false;
+            let savedFrameCss = null;
+            const getFrameEl = () => { try { return window.frameElement || null; } catch (e) { return null; } };
+            const aplicarCssFs = (activo) => {
+                const frameEl = getFrameEl();
+                cssFsActivo = activo;
+                const mapEl = document.getElementById('map');
+                if (activo) {
+                    if (frameEl) {
+                        if (savedFrameCss === null) savedFrameCss = frameEl.style.cssText || '';
+                        frameEl.style.cssText = (savedFrameCss ? savedFrameCss + ';' : '') +
+                            'position:fixed !important; inset:0px !important; width:100vw !important; height:100vh !important; max-width:100vw !important; z-index:999999 !important; background:#ffffff !important; border:none !important; border-radius:0 !important;';
+                    }
+                    if (mapEl) mapEl.classList.toggle('css-fullscreen-active', true);
                 } else {
-                    const ex = document.exitFullscreen();
-                    if (ex && typeof ex.catch === 'function') ex.catch(() => {});
+                    if (frameEl && savedFrameCss !== null) {
+                        frameEl.style.cssText = savedFrameCss;
+                        savedFrameCss = null;
+                    }
+                    if (mapEl) mapEl.classList.toggle('css-fullscreen-active', false);
+                }
+                document.getElementById('fs-btn').innerHTML = activo ? iconCompress : iconExpand;
+                document.getElementById('fs-btn').title = activo ? 'Salir de Pantalla Completa (Esc)' : 'Pantalla Completa';
+                setTimeout(() => map.resize(), 180);
+            };
+            document.getElementById('fs-btn').onclick = function() {
+                const frameEl = getFrameEl();
+                if (frameEl) {
+                    try {
+                        frameEl.setAttribute('allowfullscreen', '');
+                        const cur = frameEl.getAttribute('allow') || '';
+                        if (!cur.includes('fullscreen')) frameEl.setAttribute('allow', (cur ? cur + '; ' : '') + 'fullscreen');
+                    } catch (e) {}
+                }
+                const natFs = document.fullscreenElement || document.webkitFullscreenElement;
+                if (natFs || cssFsActivo) {
+                    if (cssFsActivo) aplicarCssFs(false);
+                    if (natFs) {
+                        const ex = document.exitFullscreen || document.webkitExitFullscreen;
+                        if (ex) Promise.resolve(ex.call(document)).catch(() => aplicarCssFs(false));
+                    }
+                } else {
+                    const target = document.documentElement;
+                    const req = target.requestFullscreen || target.webkitRequestFullscreen;
+                    if (req) {
+                        try {
+                            Promise.resolve(req.call(target)).catch(() => aplicarCssFs(true));
+                        } catch (e) {
+                            aplicarCssFs(true);
+                        }
+                    } else {
+                        aplicarCssFs(true);
+                    }
                 }
             };
-            document.addEventListener('fullscreenchange', () => {
-                document.getElementById('fs-btn').innerHTML = document.fullscreenElement ? iconCompress : iconExpand;
-                setTimeout(() => map.resize(), 180);
+            const onFsNative = () => {
+                const nat = !!(document.fullscreenElement || document.webkitFullscreenElement);
+                if (!nat && !cssFsActivo) {
+                    document.getElementById('fs-btn').innerHTML = iconExpand;
+                    setTimeout(() => map.resize(), 180);
+                } else if (nat) {
+                    document.getElementById('fs-btn').innerHTML = iconCompress;
+                    setTimeout(() => map.resize(), 180);
+                }
+            };
+            document.addEventListener('fullscreenchange', onFsNative);
+            document.addEventListener('webkitfullscreenchange', onFsNative);
+            window.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Escape' && cssFsActivo) aplicarCssFs(false);
             });
 
             // Mallado adaptativo sin recorte en bordes
@@ -2176,14 +2242,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+_ruta_logo_ssig = DIRECTORIO_RAIZ / "assets" / "image_177adb.png"
+_logo_ssig_data_uri = ""
+if _ruta_logo_ssig.is_file():
+    try:
+        _logo_ssig_data_uri = "data:image/png;base64," + base64.b64encode(_ruta_logo_ssig.read_bytes()).decode("ascii")
+    except Exception:
+        _logo_ssig_data_uri = ""
+
 html_code = (
     HTML_TEMPLATE
+    .replace("__MAPLIBRE_CORE_CSS__", MAPLIBRE_CORE_CSS)
+    .replace("__MAPLIBRE_CORE_JS__", MAPLIBRE_CORE_JS)
+    .replace("__MAPLIBRE_JS_ESCAPE__", MAPLIBRE_JS_ESCAPE)
+    .replace("__PMTILES_RESOLVER_JS__", MAPLIBRE_PMTILES_RESOLVER_JS)
+    .replace("__LOGO_SSIG_DATA_URI__", _logo_ssig_data_uri)
     .replace("__CATALOGO_MAPAS__", _json_seguro_html(catalogo_runtime))
     .replace("__INDICE_META__", _json_seguro_html(indice_vuln))
     .replace("__REPDA_PMTILES_URL__", _json_seguro_html(repda_pmtiles_url))
 )
 
-if hasattr(st, "iframe"):
-    st.iframe(html_code, height=760)
-else:
-    components.html(html_code, height=760)
+renderizar_html_iframe(html_code, height=760)

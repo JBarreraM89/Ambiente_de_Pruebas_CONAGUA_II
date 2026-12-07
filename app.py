@@ -157,9 +157,79 @@ pagina_actual = st.navigation(paginas)
 # Libera DataFrames/GeoJSON huérfanos de la página anterior. app.py se ejecuta en cada
 # interacción, por eso se compara contra la última página visitada.
 _id_pagina = getattr(pagina_actual, "url_path", None) or getattr(pagina_actual, "title", "")
+_titulo_pagina = getattr(pagina_actual, "title", "")
 if st.session_state.get("_pagina_previa") != _id_pagina:
-    for _k in [k for k in st.session_state.keys() if k.startswith(("df_", "geojson_"))]:
-        del st.session_state[_k]
+    _prefijos_transitorios = (
+        "geojson_",
+        "geo_bytes_",
+        "doc_listo_",
+        "calculado_df_",
+    )
+    _claves_pesadas = {"bytes_excel_balance", "kmz_bytes", "kmz_firma", "puntos_recien_cargados"}
+    if _titulo_pagina != "SIG":
+        _claves_pesadas.update({"sig_capas_usuario", "lista_marcadores"})
+        _prefijos_transitorios = _prefijos_transitorios + (
+            "geo_err_", "file_id_", "p_aprov_", "p_vol_", "chat_history_",
+        )
+    if _titulo_pagina not in ("Reportes", "Analista Estadístico"):
+        _ruta_zip = st.session_state.get("ruta_zip_generado")
+        if _ruta_zip and os.path.isfile(str(_ruta_zip)):
+            try:
+                os.remove(str(_ruta_zip))
+            except OSError:
+                pass
+        _claves_pesadas.update({"datos_reporte_nacional", "ruta_zip_generado"})
+    if _titulo_pagina != "Analista Estadístico" and isinstance(st.session_state.get("ui_history_groq"), list):
+        _hist_ia = st.session_state["ui_history_groq"][-20:]
+        for _msg_ia in _hist_ia:
+            if isinstance(_msg_ia, dict):
+                _msg_ia.pop("figura", None)
+                _msg_ia.pop("dataframe", None)
+        st.session_state["ui_history_groq"] = _hist_ia
+    if _titulo_pagina != "Generador BAS":
+        _claves_pesadas.update({
+            "table_eh", "table_usos", "table_sh", "table_etr",
+            "table_dvs", "table_eas", "firma_excel_balance", "historico_resultados",
+            "eh_acumulado", "eas_acumulado", "sh_acumulado", "etr_acumulado", "dvs_anualizado",
+            "mensaje_table_eh", "mensaje_table_eas", "mensaje_table_sh",
+            "mensaje_etr", "mensaje_dvs", "auto_calc",
+            "datos_drive_cargados", "modo_historico", "veas_historico",
+            "lista_archivos_nube", "last_clave_cache",
+        })
+        _prefijos_transitorios = _prefijos_transitorios + ("editor_reactivo_",)
+    if _titulo_pagina != "Red Piezométrica":
+        _claves_pesadas.update({
+            "repda_custom_df", "poligono_personalizado",
+            "loocv_resultados", "marcadores_piezo",
+        })
+        _prefijos_transitorios = _prefijos_transitorios + ("res_cob_", "res_dv_")
+    if _titulo_pagina != "Modelo Conceptual":
+        _claves_pesadas.add("lista_marcadores_mc")
+        _prefijos_transitorios = _prefijos_transitorios + ("csv_up_mc_",)
+    if _titulo_pagina != "Hidrogeoquímica":
+        _claves_pesadas.update({
+            "df_hidro_raw",
+            "piper_familias_dataset_cache",
+            "piper_familias_activas",
+            "hidro_ultimo_archivo_sig",
+            "hidro_acuifero_auto_msg",
+            "es_demostracion_hidro",
+        })
+
+    _mc_v_actual = st.session_state.get("mc_pts_ver", 0)
+    _prefijos_mc = (
+        "mc_nombre_punto_",
+        "mc_tipo_punto_",
+        "mc_lat_punto_",
+        "mc_lon_punto_",
+        "mc_prof_punto_",
+        "mc_ne_punto_",
+    )
+    for _k in list(st.session_state.keys()):
+        if _k.startswith(_prefijos_transitorios) or _k in _claves_pesadas:
+            del st.session_state[_k]
+        elif _k.startswith(_prefijos_mc) and not _k.endswith(f"_{_mc_v_actual}"):
+            del st.session_state[_k]
     gc.collect()
     st.session_state["_pagina_previa"] = _id_pagina
 

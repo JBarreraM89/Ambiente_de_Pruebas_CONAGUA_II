@@ -18,20 +18,31 @@ import datetime
 import zipfile
 import folium
 import shutil
+import tempfile
 import uuid
 import time
 import json
 import os
+import re
 import gc
 import logging
+import threading
 import numpy as np
-from streamlit_folium import st_folium
+from pathlib import Path
 from plotly.subplots import make_subplots
 
 # --- IMPORTACIONES DEL CORE (FASE 1 y 2) ---
-from utils.styles import inyectar_css_oficial, banner_institucional, inyectar_css_navegacion
-from core.data_loader import (cargar_catalogo, cargar_historico_excel, obtener_datos_maestros_compartidos,
-                              normalizar_serie_clave)
+from utils.styles import inyectar_css_oficial, banner_institucional
+from core.balance_nom011 import (
+    calcular_flujo_vectorizado as _calcular_flujo_nom011,
+    calcular_etr_vectorizado as _calcular_etr_nom011,
+    calcular_dvs_vectorizado as _calcular_dvs_nom011,
+    calcular_componentes_nom011,
+)
+from core.data_loader import (DIRECTORIO_RAIZ, cargar_catalogo, cargar_historico_excel,
+                              limpiar_cache_disco_lru, obtener_datos_maestros_compartidos,
+                              normalizar_clave, normalizar_serie_clave)
+from core.maplibre_builder import renderizar_html_iframe
 
 logger = logging.getLogger(__name__)
 
@@ -50,26 +61,64 @@ st.caption("Generación de resumen de resultados de Balances de Aguas Subterrán
 if "sesion_id" not in st.session_state:
     st.session_state.sesion_id = uuid.uuid4().hex
 
-CARPETA_TEMPORAL = "temp_balances_oficial"
+def _resolver_carpeta_temporal() -> str:
+    env_dir = os.environ.get("CONAGUA_TEMP_DIR")
+    if env_dir:
+        return env_dir
+    primaria = str(DIRECTORIO_RAIZ / "temp_balances_oficial")
+    try:
+        os.makedirs(primaria, exist_ok=True)
+        prueba = os.path.join(primaria, f".write_test_{os.getpid()}")
+        with open(prueba, "wb"):
+            pass
+        os.remove(prueba)
+        return primaria
+    except OSError:
+        return os.path.join(tempfile.gettempdir(), "conagua_balances_oficial")
+
+
+CARPETA_TEMPORAL = _resolver_carpeta_temporal()
 CARPETA_JSONS = os.path.join(CARPETA_TEMPORAL, "jsons_cache_global")
 USER_TEMP_DIR = os.path.join(CARPETA_TEMPORAL, st.session_state.sesion_id)
 
 os.makedirs(CARPETA_JSONS, exist_ok=True)
 os.makedirs(USER_TEMP_DIR, exist_ok=True)
+try:
+    os.utime(USER_TEMP_DIR, None)
+except OSError:
+    pass
 INDEX_CACHE = os.path.join(CARPETA_JSONS, "smart_cache_oficial.json")
+
+@st.cache_resource(show_spinner=False)
+def _candado_index_cache() -> threading.Lock:
+    """Candado compartido entre sesiones para actualizar smart_cache_oficial.json sin colisiones."""
+    return threading.Lock()
 
 def limpiar_temporales_antiguos():
     try:
         now = time.time()
+        try:
+            os.utime(USER_TEMP_DIR, None)
+        except OSError:
+            pass
         for f in os.listdir(CARPETA_TEMPORAL):
             path = os.path.join(CARPETA_TEMPORAL, f)
             if os.path.isdir(path) and f != "jsons_cache_global":
                 if os.stat(path).st_mtime < now - 7200:
                     shutil.rmtree(path, ignore_errors=True)
+        with _candado_index_cache():
+            limpiar_cache_disco_lru(Path(CARPETA_JSONS), max_mb=120.0, preservar_nombres={"smart_cache_oficial.json"})
     except Exception:
         pass
 
-limpiar_temporales_antiguos()
+@st.cache_data(show_spinner=False, max_entries=1, ttl=900)
+def _limpiar_temporales_periodico() -> bool:
+    """Ejecuta la limpieza LRU/temporales como máximo cada 15 min para no expulsar cachés en cada rerun."""
+    limpiar_temporales_antiguos()
+    return True
+
+
+_limpiar_temporales_periodico()
 
 def guardar_json_atomico(data, ruta):
     ruta_tmp = f"{ruta}.{uuid.uuid4().hex}.tmp"
@@ -80,46 +129,24 @@ def guardar_json_atomico(data, ruta):
 # ==========================================
 # 1. FUNCIONES WORKER (DESCARGA Y PROCESAMIENTO)
 # ==========================================
-def worker_extraccion(archivo, token, retries=3):
+def worker_extraccion(archivo, token):
     id_arch = archivo['id']
     nom_arch = archivo['name']
-    from core.drive_api import descargar_json_crudo_rapido  # import local: el módulo se reejecuta en cada rerun
-    
-    for intento in range(retries):
-        try:
-            data = descargar_json_crudo_rapido(id_arch, token)
-            if not data:
-                return {"estado": "error", "id": id_arch, "name": nom_arch}
-            
-            ruta_json_fisico = os.path.join(CARPETA_JSONS, f"{id_arch}.json")
-            guardar_json_atomico(data, ruta_json_fisico)  # escritura atómica: otra sesión nunca lee un JSON a medias
-                
-            return {"estado": "exito", "id": id_arch, "modifiedTime": archivo.get('modifiedTime')}
-            
-        except Exception as e:
-            if "429" in str(e) or "Too Many Requests" in str(e):
-                time.sleep((intento + 1) * 2)
-            else:
-                if intento == retries - 1:
-                    return {"estado": "error", "id": id_arch, "name": nom_arch, "error": str(e)}
-    return {"estado": "error", "id": id_arch, "name": nom_arch, "error": "Max retries excedido"}
+    from core.drive_api import descargar_json_crudo_rapido, obtener_token_acceso
+
+    try:
+        data = descargar_json_crudo_rapido(id_arch, token, on_401_refresh=lambda: obtener_token_acceso(forzar_refresco=True))
+        if not data:
+            return {"estado": "error", "id": id_arch, "name": nom_arch}
+
+        ruta_json_fisico = os.path.join(CARPETA_JSONS, f"{id_arch}.json")
+        guardar_json_atomico(data, ruta_json_fisico)  # escritura atómica: otra sesión nunca lee un JSON a medias
+        return {"estado": "exito", "id": id_arch, "modifiedTime": archivo.get('modifiedTime')}
+    except Exception as e:
+        return {"estado": "error", "id": id_arch, "name": nom_arch, "error": str(e)}
 
 def calc_flujos_vectorizado(datos, cols):
-    df = pd.DataFrame(datos)
-    if df.empty: return pd.DataFrame(columns=cols)
-    for c in ['Longitud B [m]', 'Ancho a [m]', 'h2-h1 [m]', 'Transmisividad T [m²/s]']:
-        if c not in df.columns: df[c] = 0.0
-    ancho = pd.to_numeric(df['Ancho a [m]'], errors='coerce').fillna(0.0)
-    h2_h1 = pd.to_numeric(df['h2-h1 [m]'], errors='coerce').fillna(0.0)
-    trans = pd.to_numeric(df['Transmisividad T [m²/s]'], errors='coerce').fillna(0.0)
-    longB = pd.to_numeric(df['Longitud B [m]'], errors='coerce').fillna(0.0)
-    df['Gradiente i'] = np.where(ancho > 0, h2_h1 / ancho, 0.0)
-    df['Caudal Q [m³/s]'] = trans * df['Gradiente i'] * longB
-    if 'Volumen [hm³/año]' not in df.columns or pd.to_numeric(df['Volumen [hm³/año]'], errors='coerce').fillna(0.0).sum() == 0:
-        df['Volumen [hm³/año]'] = df['Caudal Q [m³/s]'] * 31.536
-    for c in cols:
-        if c not in df.columns: df[c] = ""
-    return df[cols]
+    return _calcular_flujo_nom011(datos, cols_salida=cols, preservar_volumen_existente=True)
 
 def worker_generar_excel(f_maestra, anio_procesado, user_dir):
     try:
@@ -151,21 +178,13 @@ def worker_generar_excel(f_maestra, anio_procesado, user_dir):
             bombeo_calc = df_usos['Volumen [hm³/año]'].sum()
         else: 
             df_usos = pd.DataFrame(columns=['Tipo de Uso', 'Volumen [hm³/año]', 'Porcentaje (%)'])
-            bombeo_calc = float(res.get("B_total", 0.0))
+            bombeo_calc = float(res.get("B_total") or 0.0)
 
         df_etr = pd.DataFrame(tabs.get('etr', []))
-        etr_json = float(res.get("ETR", 0.0))
+        etr_json = float(res.get("ETR") or 0.0)
+        pme_val = float(conf.get("PME") or 5.0)
         if not df_etr.empty:
-            pme = float(conf.get("PME", 5.0))
-            lsup = pd.to_numeric(df_etr.get('Límite Sup [m]'), errors='coerce')
-            linf = pd.to_numeric(df_etr.get('Límite Inf [m]'), errors='coerce')
-            area_etr = pd.to_numeric(df_etr.get('Área [km²]'), errors='coerce').fillna(0.0)
-            lamina = pd.to_numeric(df_etr.get('Lámina ETR [m]'), errors='coerce').fillna(0.0)
-            df_etr['Prof. Media (PM) [m]'] = np.where(lsup.isna(), np.nan, np.where(linf.isna(), lsup, (lsup+linf)/2.0))
-            pm = df_etr['Prof. Media (PM) [m]']
-            df_etr['% ETR'] = np.where(pd.notna(pm) & (pm < pme) & (pme > 0), ((pme - pm)/pme)*100, 0.0)
-            if 'Volumen [hm³/año]' not in df_etr.columns or pd.to_numeric(df_etr['Volumen [hm³/año]'], errors='coerce').fillna(0.0).sum() == 0:
-                df_etr['Volumen [hm³/año]'] = area_etr * lamina * (df_etr['% ETR']/100.0)
+            df_etr = _calcular_etr_nom011(df_etr, pme_val, preservar_volumen_existente=True)
             etr_acumulado_tabla = pd.to_numeric(df_etr['Volumen [hm³/año]'], errors='coerce').sum(skipna=True)
             etr_acumulado = etr_json if etr_acumulado_tabla == 0 else etr_acumulado_tabla
         else:
@@ -175,13 +194,7 @@ def worker_generar_excel(f_maestra, anio_procesado, user_dir):
 
         df_dvs = pd.DataFrame(tabs.get('dvs', []))
         if not df_dvs.empty:
-            l1 = pd.to_numeric(df_dvs.get('Límite 1 [m]'), errors='coerce')
-            l2 = pd.to_numeric(df_dvs.get('Límite 2 [m]'), errors='coerce')
-            area = pd.to_numeric(df_dvs.get('Área [km²]'), errors='coerce').fillna(0.0)
-            sy = pd.to_numeric(df_dvs.get('Sy'), errors='coerce').fillna(0.0)
-            df_dvs['Evolución Media [m]'] = np.where(l1.isna(), np.nan, np.where(l2.isna(), l1, (l1+l2)/2.0))
-            if 'Volumen Parcial [hm³]' not in df_dvs.columns or pd.to_numeric(df_dvs['Volumen Parcial [hm³]'], errors='coerce').fillna(0.0).sum() == 0:
-                df_dvs['Volumen Parcial [hm³]'] = np.where(pd.notna(df_dvs['Evolución Media [m]']), df_dvs['Evolución Media [m]'] * area * sy, np.nan)
+            df_dvs = _calcular_dvs_nom011(df_dvs, preservar_volumen_existente=True)
             DVS_t = pd.to_numeric(df_dvs['Volumen Parcial [hm³]'], errors='coerce').sum(skipna=True)
         else:
             df_dvs = pd.DataFrame(columns=['Polígono / Rango', 'Límite 1 [m]', 'Límite 2 [m]', 'Evolución Media [m]', 'Área [km²]', 'Sy', 'Volumen Parcial [hm³]'])
@@ -202,32 +215,42 @@ def worker_generar_excel(f_maestra, anio_procesado, user_dir):
         a_base = int(periodo_dvs.get("a_base") or 2020)
         a_tope = int(periodo_dvs.get("a_tope") or 2025)
         rda = a_tope - a_base
-        dvs_anualizado = round(float(res.get("DVS", DVS_t / rda if rda > 0 else 0.0)), 1)
+        dvs_raw_res = res.get("DVS")
+        dvs_anualizado = round(float(dvs_raw_res if dvs_raw_res is not None else (DVS_t / rda if rda > 0 else 0.0)), 1)
 
-        bombeo_1d = round(float(bombeo_calc), 1)
-        sh_1d = round(float(sh_acumulado), 1)
-        etr_1d = round(float(etr_acumulado), 1)
-        eh_1d = round(float(eh_acumulado), 1)
-        eas_1d = round(float(eas_acumulado), 1)
-
-        recarga_t = float(res.get("Recarga_Total", round(rr_val + eh_1d + val_rv_calc, 1)))
-        descarga_t = round(bombeo_1d + sh_1d + etr_1d + val_ssb + val_dfb + val_dm, 1)
-
-        # Detalle de DNC por componente oficial (NOM-011-CONAGUA)
         dnc_params = conf.get("dnc_params") or {}
-        p_etr = float(dnc_params.get("p_etr") or 0.0)
-        p_sh = float(dnc_params.get("p_sh") or 0.0)
-        p_ssb = float(dnc_params.get("p_ssb") or 0.0)
-        p_dfb = float(dnc_params.get("p_dfb") or 0.0)
-        p_dm = float(dnc_params.get("p_dm") or 0.0)
+        _bal_res = calcular_componentes_nom011(
+            bombeo=bombeo_calc, etr=etr_acumulado, sh=sh_acumulado, ssb=val_ssb,
+            dfb=val_dfb, dm=val_dm, dvs=dvs_anualizado, eh=eh_acumulado,
+            eas=eas_acumulado, rr=rr_val,
+            pct_dnc_etr=float(dnc_params.get("p_etr") or 0.0),
+            pct_dnc_sh=float(dnc_params.get("p_sh") or 0.0),
+            pct_dnc_ssb=float(dnc_params.get("p_ssb") or 0.0),
+            pct_dnc_dfb=float(dnc_params.get("p_dfb") or 0.0),
+            pct_dnc_dm=float(dnc_params.get("p_dm") or 0.0),
+            veas=veas_calc,
+            dnc_override=dnc_total_calc, rv_override=val_rv_calc, ri_override=val_ri_calc,
+        )
+        bombeo_1d = _bal_res["b_1d"]
+        sh_1d = _bal_res["sh_1d"]
+        etr_1d = _bal_res["etr_1d"]
+        eh_1d = _bal_res["eh_1d"]
+        eas_1d = _bal_res["eas_1d"]
+        _recarga_raw = res.get("Recarga_Total")
+        try:
+            recarga_t = float(_recarga_raw) if _recarga_raw is not None else _bal_res["recarga_total"]
+        except (TypeError, ValueError):
+            recarga_t = _bal_res["recarga_total"]
+        descarga_t = _bal_res["descarga_total"]
 
-        d_etr = round(etr_1d * (p_etr / 100.0), 1)
-        d_sh = round(sh_1d * (p_sh / 100.0), 1)
-        d_ssb = round(val_ssb * (p_ssb / 100.0), 1)
-        d_dfb = round(val_dfb * (p_dfb / 100.0), 1)
-        d_dm = round(val_dm * (p_dm / 100.0), 1)
-        dnc_detalle = [d_etr, d_sh, d_ssb, d_dfb, d_dm]
-        pme_val = float(conf.get("PME") or 5.0)
+        # Detalle de DNC por componente oficial redondeado a 1 decimal (NOM-011-CONAGUA)
+        dnc_detalle = [
+            round(_bal_res["etr_1d"] * (float(dnc_params.get("p_etr") or 0.0) / 100.0), 1),
+            round(_bal_res["sh_1d"] * (float(dnc_params.get("p_sh") or 0.0) / 100.0), 1),
+            round(val_ssb * (float(dnc_params.get("p_ssb") or 0.0) / 100.0), 1),
+            round(val_dfb * (float(dnc_params.get("p_dfb") or 0.0) / 100.0), 1),
+            round(val_dm * (float(dnc_params.get("p_dm") or 0.0) / 100.0), 1),
+        ]
 
         df_ind_resumen = pd.DataFrame([
             {"Concepto": "Retornos por Riego (Rr)", "Volumen (hm³)": rr_val},
@@ -250,11 +273,17 @@ def worker_generar_excel(f_maestra, anio_procesado, user_dir):
         
         fuente_b = conf.get("fuente_b", "Censo")
         anio_b = conf.get("anio_b", "2026")
-        clave_ac = str(f_maestra.get("Clave", "ND"))
-        nom_ac = str(f_maestra.get("Acuífero", "ND")).replace(" ", "_")
+        clave_ac_cruda = str(f_maestra.get("Clave", "ND"))
+        clave_ac = re.sub(r'[^A-Za-z0-9_-]+', '_', clave_ac_cruda).strip("._") or "ND"
+        nom_ac_crudo = str(f_maestra.get("Acuífero", "ND")).replace(" ", "_")
+        nom_ac = re.sub(r'[<>:"/\\|?*]+', '_', nom_ac_crudo).strip("._") or "Acuifero"
         nom_x = f"Balance_{clave_ac}_{nom_ac}_{anio_procesado}.xlsx"
-        
-        ruta_ind = os.path.join(user_dir, nom_x)
+
+        base_dir_res = Path(user_dir).resolve()
+        ruta_ind_path = (base_dir_res / nom_x).resolve()
+        if not ruta_ind_path.is_relative_to(base_dir_res):
+            raise ValueError(f"Ruta de exportación fuera del directorio temporal: {nom_x}")
+        ruta_ind = str(ruta_ind_path)
         generar_excel_matriz(
             df_ind_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_eas,
             dvs_anualizado, fuente_b, anio_b, a_base, a_tope, rda,
@@ -262,7 +291,7 @@ def worker_generar_excel(f_maestra, anio_procesado, user_dir):
         )
         
         return (ruta_ind, f"Balances_Individuales/{nom_x}")
-    except Exception as e:
+    except Exception:
         logger.exception("Error generando Excel para el acuífero %s", f_maestra.get('Clave'))
         return None
 
@@ -368,7 +397,7 @@ if activar_tendencia:
 
 if st.button("🔍 Escanear Drive y Generar Reporte", type="primary"):
     from core.drive_api import buscar_metadatos_drive, obtener_token_acceso, ErrorDrive
-    limpiar_temporales_antiguos()    
+    limpiar_temporales_antiguos()
     if activar_tendencia and anio_comparacion >= anio_reporte:
         st.error("⚠️ Error de lógica temporal: El año histórico no puede ser mayor o igual al evaluado.")
         st.stop()
@@ -401,13 +430,14 @@ if st.button("🔍 Escanear Drive y Generar Reporte", type="primary"):
     texto_progreso = st.empty()
     barra_progreso = st.progress(0)
     
-    cache_index = {}
-    if os.path.exists(INDEX_CACHE):
-        try:
-            with open(INDEX_CACHE, 'r') as f:
-                cache_index = json.load(f)
-        except (OSError, ValueError):
-            cache_index = {}  # índice ilegible: se vuelve a descargar todo
+    with _candado_index_cache():
+        cache_index = {}
+        if os.path.exists(INDEX_CACHE):
+            try:
+                with open(INDEX_CACHE, 'r', encoding='utf-8') as f:
+                    cache_index = json.load(f)
+            except (OSError, ValueError):
+                cache_index = {}  # índice ilegible: se vuelve a descargar todo
 
     archivos_a_descargar = []
     for arch in archivos_totales:
@@ -427,17 +457,27 @@ if st.button("🔍 Escanear Drive y Generar Reporte", type="primary"):
             st.error("❌ No se pudo autenticar con Google Drive. Revisa las credenciales en secrets.toml.")
             st.stop()
         
+        nuevas_entradas = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             futuros = {executor.submit(worker_extraccion, arch, token): arch for arch in archivos_a_descargar}
             for i, fut in enumerate(concurrent.futures.as_completed(futuros)):
                 res = fut.result()
                 if res['estado'] == 'exito':
-                    cache_index[res['id']] = res['modifiedTime']
+                    nuevas_entradas[res['id']] = res['modifiedTime']
                 else:
                     omitidos_errores.append(f"{res.get('name', 'Desconocido')} - Error interno")
                 barra_progreso.progress((i + 1) / len(archivos_a_descargar))
                 
-        guardar_json_atomico(cache_index, INDEX_CACHE)
+        with _candado_index_cache():
+            index_actual = {}
+            if os.path.exists(INDEX_CACHE):
+                try:
+                    with open(INDEX_CACHE, 'r', encoding='utf-8') as f:
+                        index_actual = json.load(f)
+                except (OSError, ValueError):
+                    index_actual = {}
+            index_actual.update(nuevas_entradas)
+            guardar_json_atomico(index_actual, INDEX_CACHE)
 
     texto_progreso.success("⚡ Ejecutando Deep Scan en expedientes JSON...")
     datos_maestros = []
@@ -447,7 +487,9 @@ if st.button("🔍 Escanear Drive y Generar Reporte", type="primary"):
     for arch in archivos_drive_actual:
         fid = arch['id']
         fnom = arch['name']
-        clave = fnom.split('_')[0]
+        clave_raw = fnom.split('_')[0]
+        clave_norm = normalizar_clave(clave_raw) or clave_raw
+        clave = re.sub(r'[^A-Za-z0-9_-]+', '_', str(clave_norm)).strip("._") or "ND"
         
         if clave in ids_procesados:
             omitidos_duplicados.append(fnom)
@@ -474,7 +516,13 @@ if st.button("🔍 Escanear Drive y Generar Reporte", type="primary"):
             
             if activar_tendencia:
                 # 1. Escaneo Profundo JSON: Extraemos todo lo del año pasado (Uso Agrícola, ETR, etc)
-                arch_hist = next((a for a in archivos_drive_hist if a['name'].startswith(f"{clave}_")), None)
+                arch_hist = next(
+                    (
+                        a for a in archivos_drive_hist
+                        if (normalizar_clave(a['name'].split('_')[0]) or a['name'].split('_')[0]) == clave
+                    ),
+                    None,
+                )
                 if arch_hist:
                     ruta_hist = os.path.join(CARPETA_JSONS, f"{arch_hist['id']}.json")
                     datos_hist_json = extraer_datos_balance(ruta_hist)
@@ -561,6 +609,8 @@ if "datos_reporte_nacional" in st.session_state:
             df_maestro['ESTADO'] = df_maestro['ESTADO'].fillna('DESCONOCIDO')
             columnas_finales = ['Clave', 'ESTADO', 'Acuífero'] + [c for c in df_maestro.columns if c not in ['Clave', 'ESTADO', 'Acuífero', 'CLAVE_SIGM', 'ruta_fisica']]
             df_maestro = df_maestro[columnas_finales]
+        elif 'ESTADO' not in df_maestro.columns:
+            df_maestro['ESTADO'] = 'DESCONOCIDO'
         
         st.markdown("---")
         st.subheader("📊 Panel de Control y Avance de Procesamiento")
@@ -704,7 +754,7 @@ if "datos_reporte_nacional" in st.session_state:
                     fig_scatter.add_shape(type="line", x0=0, y0=0, x1=max_val, y1=max_val, line=dict(color="#9f2241", dash="dash"))
                     fig_scatter.add_annotation(x=max_val*0.8, y=max_val*0.8, text="Línea de Equilibrio Hidrogeológico (R = DNC + VEAS)", showarrow=False, yshift=15, font=dict(color="#9f2241"))
                     fig_scatter.update_layout(height=500)
-                    st.plotly_chart(fig_scatter, use_container_width=True)
+                    st.plotly_chart(fig_scatter, width="stretch")
 
             # --- TAB 3: ESTRUCTURA DE EXTRACCIÓN CONCESIONADA (TREEMAP) ---
             with tab_mapa:
@@ -721,7 +771,7 @@ if "datos_reporte_nacional" in st.session_state:
                     )
                     fig_tree.update_traces(root_color="lightgrey", marker=dict(line=dict(color='white', width=0.5)))
                     fig_tree.update_layout(height=600, margin=dict(t=40, l=10, r=10, b=10))
-                    st.plotly_chart(fig_tree, use_container_width=True)
+                    st.plotly_chart(fig_tree, width="stretch")
 
            # --- TAB 4: DISPERSIÓN REGIONAL (BOXPLOT) ---
             with tab_distribucion:
@@ -738,7 +788,7 @@ if "datos_reporte_nacional" in st.session_state:
                     )
                     fig_box.add_hline(y=0, line_dash="dash", line_color="red", annotation_text="Límite 0 hm³", annotation_position="bottom right")
                     fig_box.update_layout(height=500, showlegend=False, xaxis_title="", yaxis_title="Disponibilidad (DMA) hm³")
-                    st.plotly_chart(fig_box, use_container_width=True)
+                    st.plotly_chart(fig_box, width="stretch")
             
             # --- TAB 5: MAPAS SINCRONIZADOS (EVOLUCIÓN INTERANUAL) ---
             with tab_espacial:
@@ -761,11 +811,16 @@ if "datos_reporte_nacional" in st.session_state:
                             gdf_maestro = obtener_datos_maestros_compartidos()
                         
                             if gdf_maestro is not None and not df_riesgo.empty:
-                                gdf_maestro = gdf_maestro.assign(CLV_ACUI=normalizar_serie_clave(gdf_maestro['CLV_ACUI']))
-                                df_riesgo_local = df_riesgo.copy()
-                                df_riesgo_local['Clave_Str'] = df_riesgo_local['Clave'].astype(str).str.zfill(4)
-                            
-                                gdf_mapa = gdf_maestro.merge(df_riesgo_local, left_on='CLV_ACUI', right_on='Clave_Str', how='inner')
+                                cols_gdf = [c for c in ("CLV_ACUI", "NOM_ACUI", "geometry") if c in gdf_maestro.columns]
+                                gdf_base = gdf_maestro[cols_gdf].copy()
+                                gdf_base["CLV_ACUI"] = normalizar_serie_clave(gdf_base["CLV_ACUI"])
+
+                                col_dma_hist = f"DMA {anio_comparacion}"
+                                cols_riesgo = [c for c in ("Clave", col_dma_hist, "Disponibilidad (DMA)") if c in df_riesgo.columns]
+                                df_riesgo_local = df_riesgo[cols_riesgo].copy()
+                                df_riesgo_local["Clave_Str"] = normalizar_serie_clave(df_riesgo_local["Clave"])
+
+                                gdf_mapa = gdf_base.merge(df_riesgo_local, left_on="CLV_ACUI", right_on="Clave_Str", how="inner")
                             
                                 if not gdf_mapa.empty:
                                     # Optimización: Simplificación geométrica para escala nacional (acelera render)
@@ -850,9 +905,8 @@ if "datos_reporte_nacional" in st.session_state:
                                     ).add_to(m_dual.m2)
 
                                     # Renderizado unidireccional directo (sin eventos de retorno que causen reruns)
-                                    import streamlit.components.v1 as _components
                                     mapa_html = m_dual.get_root().render()
-                                    _components.html(mapa_html, height=620)
+                                    renderizar_html_iframe(mapa_html, height=620)
                                 else:
                                     st.warning("No se encontraron coincidencias geográficas para estos acuíferos.")
 
@@ -887,7 +941,7 @@ if "datos_reporte_nacional" in st.session_state:
                         title="Balance Hidrológico Consolidado (Suma del Filtro Actual)",
                         height=500, margin=dict(t=75, b=50)
                     )
-                    st.plotly_chart(fig_macro, use_container_width=True)
+                    st.plotly_chart(fig_macro, width="stretch")
                     
                 with col_exec2:
                     # 2. CURVA DE PARETO (Focalización del Déficit)
@@ -917,7 +971,7 @@ if "datos_reporte_nacional" in st.session_state:
                         fig_pareto.update_yaxes(title_text="Volumen de Déficit |DMA| (hm³)", secondary_y=False)
                         fig_pareto.update_yaxes(title_text="Porcentaje Acumulado (%)", range=[0, 105], secondary_y=True)
                         
-                        st.plotly_chart(fig_pareto, use_container_width=True)
+                        st.plotly_chart(fig_pareto, width="stretch")
                     else:
                         st.success("✨ Excelente noticia: No hay déficit hídrico en la región seleccionada para generar la Curva de Pareto.")
         # --- TAB 7: GEMELO DIGITAL (SIMULADOR WHAT-IF) ---
@@ -1019,7 +1073,7 @@ if "datos_reporte_nacional" in st.session_state:
                             totals={"marker": {"color": "#b38e5d" if dma_tot_sim >= 0 else "#691c32"}}
                         ))
                         fig_sim_macro.update_layout(title="Contabilidad Hídrica en Escenario Proyectado", height=450, margin=dict(t=50, b=50))
-                        st.plotly_chart(fig_sim_macro, use_container_width=True)
+                        st.plotly_chart(fig_sim_macro, width="stretch")
                     
                     with col_chart2:
                         if not df_alertas.empty:
@@ -1036,7 +1090,7 @@ if "datos_reporte_nacional" in st.session_state:
                         
                             st.dataframe(
                                 df_alertas[['Acuífero', 'Categoria_Alerta', 'Disponibilidad (DMA)', 'DMA_Simulada', 'Impacto (Pérdida)']].rename(columns={'Disponibilidad (DMA)': 'DMA Actual'}),
-                                use_container_width=True, hide_index=True
+                                width="stretch", hide_index=True
                             )
                         else:
                             st.success("✅ Bajo este escenario, ningún acuífero entra en nuevo déficit ni empeora su situación actual.")
@@ -1081,7 +1135,8 @@ if "datos_reporte_nacional" in st.session_state:
                                 
                                 # 1. Resumen Maestro Nacional a disco temporal
                                 ruta_resumen = os.path.join(USER_TEMP_DIR, f"00_Resumen_Nacional_{anio_procesado}.xlsx")
-                                df_maestro.drop(columns=['Etiqueta_Busqueda', 'ruta_fisica'], errors='ignore').fillna("N/D").to_excel(ruta_resumen, index=False, sheet_name="Resumen_Nacional")
+                                from utils.formatters import sanear_df_excel
+                                sanear_df_excel(df_maestro.drop(columns=['Etiqueta_Busqueda', 'ruta_fisica'], errors='ignore').fillna("N/D")).to_excel(ruta_resumen, index=False, sheet_name="Resumen_Nacional")
                                 z.write(ruta_resumen, arcname=f"00_Resumen_Nacional_{anio_procesado}.xlsx")
                                 try:
                                     os.remove(ruta_resumen)
@@ -1103,8 +1158,14 @@ if "datos_reporte_nacional" in st.session_state:
                                         resultado = fut.result()
                                         if resultado:
                                             ruta_ind, arc_name = resultado
-                                            z.write(ruta_ind, arcname=arc_name)
-                                            os.remove(ruta_ind)
+                                            try:
+                                                z.write(ruta_ind, arcname=arc_name)
+                                            finally:
+                                                if os.path.exists(ruta_ind):
+                                                    try:
+                                                        os.remove(ruta_ind)
+                                                    except OSError:
+                                                        pass
                                         else:
                                             fallidos_excel.append(str(futuros[fut].get("Clave", "?")))
                                             
@@ -1118,7 +1179,10 @@ if "datos_reporte_nacional" in st.session_state:
                             st.session_state["ruta_zip_generado"] = zip_path
                             st.session_state["aviso_excel_fallidos"] = fallidos_excel
                             status.update(label="✅ Paquete ZIP generado a velocidad máxima", state="complete", expanded=False)
-                            st.rerun()
+                            try:
+                                st.rerun(scope="fragment")
+                            except TypeError:
+                                st.rerun()
                 
                 else:
                     _fallidos = st.session_state.get("aviso_excel_fallidos") or []

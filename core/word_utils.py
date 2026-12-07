@@ -4,8 +4,6 @@ import pandas as pd
 from docx.shared import Pt, RGBColor
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT
 
@@ -92,7 +90,7 @@ def forzar_bordes_tabla(tbl):
         element.set(qn('w:color'), '000000') 
         tblBorders.append(element)
     tblPr.append(tblBorders)
-    num_headers = 2 if len(tbl.rows) == 2 else 1
+    num_headers = 1
     configurar_encabezado_repetible_y_paginacion(tbl, num_filas_encabezado=num_headers)
 
 def borrar_borde_celda(celda_obj, lado_borde):

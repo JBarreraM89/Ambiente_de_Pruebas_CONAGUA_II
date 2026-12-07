@@ -26,6 +26,7 @@ import logging
 import re
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
 import streamlit as st
@@ -38,11 +39,13 @@ logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 _TTL_CARPETAS_S = 3600
+_RE_FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
+_APPS_SCRIPT_HOSTS = frozenset({"script.google.com", "script.googleusercontent.com"})
 
 MENSAJE_SECRETS_DRIVE = (
     "Falta la configuración de Drive en .streamlit/secrets.toml (o en Secrets de Streamlit Cloud). "
     "Agrega:\n\n[drive]\nid_carpeta_raiz = \"<ID de la carpeta raíz>\"\n"
-    "url_apps_script = \"<URL del Apps Script>\"\napps_script_token = \"<token compartido (opcional)>\""
+    "url_apps_script = \"<URL del Apps Script>\"\napps_script_token = \"<token compartido requerido>\""
 )
 
 
@@ -114,6 +117,21 @@ def _credenciales_drive():
 
 
 _hilo = threading.local()
+_candado_token = threading.Lock()
+
+
+def _asegurar_credencial_vigente(credenciales, margen_segundos: int = 60, forzar: bool = False) -> None:
+    """Refresca el token OAuth bajo candado si expiró, está por expirar (<60 s) o se fuerza tras HTTP 401."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    with _candado_token:
+        expiry = getattr(credenciales, "expiry", None)
+        por_expirar = False
+        if expiry is not None:
+            ahora = _dt.now(_tz.utc) if expiry.tzinfo else _dt.now(_tz.utc).replace(tzinfo=None)
+            por_expirar = (expiry - ahora).total_seconds() <= margen_segundos
+        if forzar or not credenciales.valid or por_expirar:
+            credenciales.refresh(Request())
 
 
 def obtener_servicio_drive():
@@ -123,25 +141,33 @@ def obtener_servicio_drive():
     """
     try:
         credenciales = _credenciales_drive()
-    except Exception as exc:
+        _asegurar_credencial_vigente(credenciales)
+    except Exception:
         logger.exception("Error de autenticación en Google Drive")
-        _notificar(f"❌ Error de Autenticación en Google Drive: {exc}")
+        _notificar("❌ Error de Autenticación en Google Drive. Verifica las credenciales configuradas.")
         return None, None
     servicio = getattr(_hilo, "servicio", None)
     if servicio is None:
-        servicio = build("drive", "v3", credentials=credenciales, cache_discovery=False)
+        try:
+            import google_auth_httplib2
+            import httplib2
+            http_con_timeout = google_auth_httplib2.AuthorizedHttp(
+                credenciales, http=httplib2.Http(timeout=30)
+            )
+            servicio = build("drive", "v3", http=http_con_timeout, cache_discovery=False)
+        except ImportError:
+            servicio = build("drive", "v3", credentials=credenciales, cache_discovery=False)
         _hilo.servicio = servicio
     return servicio, credenciales
 
 
-def obtener_token_acceso():
-    """Token OAuth vigente (se refresca si hace falta) para descargas concurrentes. None si falla."""
+def obtener_token_acceso(forzar_refresco: bool = False):
+    """Token OAuth vigente (se refresca si hace falta o con forzar_refresco=True) para descargas concurrentes. None si falla."""
     _, credenciales = obtener_servicio_drive()
     if credenciales is None:
         return None
     try:
-        if not credenciales.valid:
-            credenciales.refresh(Request())
+        _asegurar_credencial_vigente(credenciales, forzar=forzar_refresco)
         return credenciales.token
     except Exception:
         logger.exception("No se pudo refrescar el token de Drive")
@@ -161,7 +187,12 @@ def obtener_id_carpeta_csvs(servicio, clave_ac, estricto=False):
     estricto=True: un error de configuración o de la API lanza ErrorDrive (None solo significa
     "la carpeta no existe"), para que quien llama no confunda un fallo con un resultado vacío.
     """
-    clave = str(clave_ac).strip()
+    texto_clave = str(clave_ac).strip() if clave_ac is not None else ""
+    if texto_clave.endswith(".0") and texto_clave[:-2].isdigit():
+        texto_clave = texto_clave[:-2]
+    clave = texto_clave.zfill(4) if texto_clave.isdigit() else texto_clave
+    if not clave:
+        return None
     with _candado_cache:
         acierto = _cache_carpetas.get(clave)
         if acierto and time.monotonic() - acierto[0] < _TTL_CARPETAS_S:
@@ -174,18 +205,38 @@ def obtener_id_carpeta_csvs(servicio, clave_ac, estricto=False):
             raise ErrorDrive("Falta la configuración de Drive (id_carpeta_raiz) en secrets.")
         return None
     try:
-        q_acuifero = ("mimeType='application/vnd.google-apps.folder' "
-                      f"and '{_escapar(raiz)}' in parents "
-                      f"and name contains '{_escapar(clave)}' and trashed=false")
-        res = servicio.files().list(
-            q=q_acuifero, fields="files(id, name)", pageSize=50,
-            includeItemsFromAllDrives=True, supportsAllDrives=True,
-        ).execute(num_retries=3)
-        carpetas = res.get("files", [])
+        sin_ceros = clave.lstrip("0") or clave
+        if sin_ceros != clave:
+            filtro_nombre = f"(name contains '{_escapar(clave)}' or name contains '{_escapar(sin_ceros)}')"
+        else:
+            filtro_nombre = f"name contains '{_escapar(clave)}'"
+        q_acuifero = (
+            "mimeType='application/vnd.google-apps.folder' "
+            f"and '{_escapar(raiz)}' in parents "
+            f"and {filtro_nombre} and trashed=false"
+        )
+        carpetas = []
+        page_token = None
+        while True:
+            res = servicio.files().list(
+                q=q_acuifero, fields="nextPageToken, files(id, name)", pageSize=200,
+                includeItemsFromAllDrives=True, supportsAllDrives=True, pageToken=page_token,
+            ).execute(num_retries=3)
+            carpetas.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
         if not carpetas:
             return None
-        # Preferir la carpeta cuyo nombre EMPIEZA con la clave (evita coincidencias parciales).
-        elegida = next((c for c in carpetas if c.get("name", "").startswith(clave)), carpetas[0])
+        # Exigir coincidencia exacta de prefijo con delimitador de clave (nunca caer a carpetas[0] arbitrario).
+        patron_clave = re.compile(rf"^{re.escape(clave)}(?:[_\-\s]|$)")
+        elegida = next((c for c in carpetas if patron_clave.match(str(c.get("name", "")).strip())), None)
+        if elegida is None and sin_ceros != clave:
+            patron_alt = re.compile(rf"^{re.escape(sin_ceros)}(?:[_\-\s]|$)")
+            elegida = next((c for c in carpetas if patron_alt.match(str(c.get("name", "")).strip())), None)
+        if elegida is None:
+            logger.warning("Ninguna carpeta de Drive coincide con el prefijo exacto de clave '%s'.", clave)
+            return None
 
         q_csvs = ("mimeType='application/vnd.google-apps.folder' "
                   f"and '{_escapar(elegida['id'])}' in parents and name='CSVS' and trashed=false")
@@ -239,11 +290,23 @@ def listar_balances_json(clave_ac, max_reintentos=4, estricto=False):
         if not id_carpeta_destino:
             return []
         query = f"name contains '.json' and '{_escapar(id_carpeta_destino)}' in parents and trashed = false"
-        resultados = servicio.files().list(
-            q=query, fields="files(id, name)", pageSize=1000,
-            includeItemsFromAllDrives=True, supportsAllDrives=True, orderBy="createdTime desc",
-        ).execute(num_retries=max_reintentos)
-        return resultados.get("files", [])
+        archivos = []
+        page_token = None
+        while True:
+            resultados = servicio.files().list(
+                q=query,
+                fields="nextPageToken, files(id, name)",
+                pageSize=1000,
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+                orderBy="createdTime desc",
+                pageToken=page_token,
+            ).execute(num_retries=max_reintentos)
+            archivos.extend(resultados.get("files", []))
+            page_token = resultados.get("nextPageToken")
+            if not page_token:
+                break
+        return archivos
     except ErrorDrive:
         raise
     except Exception as exc:
@@ -255,11 +318,15 @@ def listar_balances_json(clave_ac, max_reintentos=4, estricto=False):
 
 def descargar_balance_json_por_id(file_id):
     """Descarga y parsea un balance JSON de Drive. None si falla."""
+    fid_limpio = str(file_id or "").strip()
+    if not _RE_FILE_ID.match(fid_limpio):
+        logger.warning("Identificador de balance Drive inválido: %r", file_id)
+        return None
     servicio, _ = obtener_servicio_drive()
     if not servicio:
         return None
     try:
-        peticion = servicio.files().get_media(fileId=file_id, supportsAllDrives=True)
+        peticion = servicio.files().get_media(fileId=fid_limpio, supportsAllDrives=True)
         archivo = io.BytesIO()
         descargador = MediaIoBaseDownload(archivo, peticion)
         hecho = False
@@ -275,10 +342,13 @@ def descargar_balance_json_por_id(file_id):
 @st.cache_data(show_spinner=False, max_entries=16, ttl=3600)
 def _descargar_imagen_cache(file_id):
     """Bytes de una imagen de Drive. Si falla lanza una excepción (los fallos NO se cachean)."""
+    fid_limpio = str(file_id or "").strip()
+    if not _RE_FILE_ID.match(fid_limpio):
+        raise ValueError("Identificador de archivo de Drive inválido.")
     servicio, _ = obtener_servicio_drive()
     if servicio:
         try:
-            peticion = servicio.files().get_media(fileId=file_id, supportsAllDrives=True)
+            peticion = servicio.files().get_media(fileId=fid_limpio, supportsAllDrives=True)
             archivo = io.BytesIO()
             descargador = MediaIoBaseDownload(archivo, peticion)
             hecho = False
@@ -286,10 +356,10 @@ def _descargar_imagen_cache(file_id):
                 _, hecho = descargador.next_chunk(num_retries=3)
             return archivo.getvalue()
         except Exception:
-            logger.warning("Descarga autenticada falló para %s; se intenta el enlace público", file_id,
+            logger.warning("Descarga autenticada falló para %s; se intenta el enlace público", fid_limpio,
                            exc_info=True)
     # Respaldo: enlace público ("cualquiera con el enlace")
-    res = requests.get("https://drive.google.com/uc", params={"export": "download", "id": file_id},
+    res = requests.get("https://drive.google.com/uc", params={"export": "download", "id": fid_limpio},
                        timeout=30)
     res.raise_for_status()
     if not res.headers.get("Content-Type", "").lower().startswith("image/"):
@@ -313,23 +383,84 @@ def descargar_imagen_drive_bytes(file_id):
         return None
 
 
-def buscar_metadatos_drive(anio, estricto=False):
+def _carpetas_csvs_permitidas(servicio, raiz_id: str):
+    """Lista los IDs de subcarpetas CSVS descendientes de `raiz_id` en 2 consultas paginadas."""
+    ids_acuiferos = set()
+    page_token = None
+    q_ac = (
+        "mimeType='application/vnd.google-apps.folder' "
+        f"and '{_escapar(raiz_id)}' in parents and trashed=false"
+    )
+    while True:
+        res = servicio.files().list(
+            q=q_ac, fields="nextPageToken, files(id)", pageSize=1000,
+            includeItemsFromAllDrives=True, supportsAllDrives=True, pageToken=page_token,
+        ).execute(num_retries=3)
+        for f in res.get("files", []):
+            if f.get("id"):
+                ids_acuiferos.add(f["id"])
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+    if not ids_acuiferos:
+        return set()
+
+    ids_csvs = set()
+    page_token = None
+    q_csvs = (
+        "mimeType='application/vnd.google-apps.folder' "
+        "and name='CSVS' and trashed=false"
+    )
+    while True:
+        res = servicio.files().list(
+            q=q_csvs, fields="nextPageToken, files(id, parents)", pageSize=1000,
+            includeItemsFromAllDrives=True, supportsAllDrives=True, pageToken=page_token,
+        ).execute(num_retries=3)
+        for f in res.get("files", []):
+            padres = f.get("parents") or []
+            if f.get("id") and any(p in ids_acuiferos for p in padres):
+                ids_csvs.add(f["id"])
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+    return ids_csvs
+
+
+def buscar_metadatos_drive(anio, estricto=False, id_carpeta_raiz=None):
     """Escaneo masivo de balances '<...>_B<AA>.json' (Reporte Anual).
 
-    Con paginación y sin bucles infinitos: si Drive falla de forma persistente se detiene.
-    - estricto=False (por defecto): devuelve lo recopilado hasta el fallo y avisa en la UI.
-    - estricto=True: lanza ErrorDrive para que la página decida (recomendado para reportes).
+    Cuando existe `id_carpeta_raiz`, restringe los resultados a descendientes CSVS de esa raíz.
     """
     servicio, _ = obtener_servicio_drive()
     if not servicio:
+        if estricto:
+            raise ErrorDrive("No se pudo autenticar con Google Drive para escanear reportes.")
         return []
+
+    raiz = str(id_carpeta_raiz or _id_carpeta_raiz() or "").strip()
+    carpetas_validas = None
+    if raiz:
+        try:
+            carpetas_validas = _carpetas_csvs_permitidas(servicio, raiz)
+        except Exception as exc:
+            logger.exception("No se pudo enumerar jerarquía de Drive bajo raíz %s", raiz)
+            if estricto:
+                raise ErrorDrive(f"No se pudo validar carpeta raíz en Drive para {anio}: {exc}") from exc
+            _notificar("⚠️ No se pudo acotar el escaneo a la carpeta raíz de Drive.", nivel="warning")
+    else:
+        logger.warning("Escaneo global de Drive sin id_carpeta_raiz configurado.")
+
     sufijo = f"_B{str(anio)[-2:]}.json"
-    query = f"name contains '{_escapar(sufijo)}' and trashed=false"
+    query = (
+        f"name contains '{_escapar(sufijo)}' "
+        "and mimeType != 'application/vnd.google-apps.folder' "
+        "and trashed=false"
+    )
     archivos, page_token = [], None
     while True:
         try:
             resultados = servicio.files().list(
-                q=query, pageSize=1000, fields="nextPageToken, files(id, name, modifiedTime)",
+                q=query, pageSize=1000, fields="nextPageToken, files(id, name, modifiedTime, parents)",
                 includeItemsFromAllDrives=True, supportsAllDrives=True, pageToken=page_token,
             ).execute(num_retries=3)
         except Exception as exc:
@@ -339,25 +470,46 @@ def buscar_metadatos_drive(anio, estricto=False):
             _notificar("⚠️ La lectura de Drive se interrumpió; los resultados pueden estar incompletos.",
                        nivel="warning")
             break
-        archivos.extend(resultados.get("files", []))
+        lote = resultados.get("files", [])
+        if carpetas_validas is not None:
+            lote = [
+                a for a in lote
+                if any(p in carpetas_validas for p in (a.get("parents") or []))
+            ]
+        archivos.extend(lote)
         page_token = resultados.get("nextPageToken")
         if not page_token:
             break
     return archivos
 
 
-def descargar_json_crudo_rapido(file_id, token):
+def descargar_json_crudo_rapido(file_id, token, on_401_refresh=None):
     """Descarga concurrente (Reporte Anual) usando un token OAuth. None si falla.
 
-    Reintenta con espera exponencial ante 403/429/5xx y errores de red; 401 y 404 son definitivos.
+    Reintenta con espera exponencial ante 403/429/5xx y errores de red; ante 401 intenta
+    refrescar el token una vez si se provee `on_401_refresh`.
     """
-    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
-    headers = {"Authorization": f"Bearer {token}"}
+    fid_limpio = str(file_id or "").strip()
+    if not _RE_FILE_ID.match(fid_limpio):
+        logger.warning("Identificador de archivo Drive rechazado por formato inválido: %r", file_id)
+        return None
+    url = f"https://www.googleapis.com/drive/v3/files/{fid_limpio}?alt=media&supportsAllDrives=true"
+    token_actual = token
+    token_refrescado = False
     for intento in range(3):
+        headers = {"Authorization": f"Bearer {token_actual}"}
         try:
             res = requests.get(url, headers=headers, timeout=15)
             if res.status_code == 200:
                 return json.loads(res.content.decode("utf-8-sig").strip())
+            if res.status_code == 401 and callable(on_401_refresh) and not token_refrescado:
+                token_refrescado = True
+                nuevo_token = on_401_refresh()
+                if nuevo_token:
+                    token_actual = nuevo_token
+                    continue
+                logger.warning("Drive respondió 401 tras intentar refrescar token para %s", file_id)
+                return None
             if res.status_code in (401, 404):
                 logger.warning("Drive respondió %s para %s", res.status_code, file_id)
                 return None
@@ -381,7 +533,14 @@ def _guardado_exitoso(respuesta) -> bool:
             return bool(cuerpo["ok"])
     except ValueError:
         pass
-    return "exitosamente" in respuesta.text  # compatibilidad con el script actual
+    texto = str(getattr(respuesta, "text", "") or "").strip().lower()
+    if "exitosamente" not in texto:
+        return False
+    if re.search(r"\b(no|error|fallo|falló|invalido|inválido|denegado|rechazado)\b", texto):
+        return False
+    if any(w in texto for w in ("error", "fall", "inválid", "invalid", "deneg", "rechaz", "excep")):
+        return False
+    return True
 
 
 def guardar_balance_drive(clave_ac, nombre_ac, datos_dict, anio_corto=None):
@@ -394,6 +553,12 @@ def guardar_balance_drive(clave_ac, nombre_ac, datos_dict, anio_corto=None):
     if not url:
         _notificar(f"❌ {MENSAJE_SECRETS_DRIVE}")
         return False
+    parsed_url = urlparse(url)
+    host_url = (parsed_url.hostname or "").lower()
+    if parsed_url.scheme.lower() != "https" or host_url not in _APPS_SCRIPT_HOSTS:
+        logger.error("URL de Apps Script bloqueada por esquema o dominio no autorizado: %s", url)
+        _notificar("❌ URL de Apps Script inválida: debe usar https://script.google.com.")
+        return False
     id_carpeta_destino = obtener_id_carpeta_csvs(servicio, clave_ac)
     if not id_carpeta_destino:
         return False
@@ -404,13 +569,19 @@ def guardar_balance_drive(clave_ac, nombre_ac, datos_dict, anio_corto=None):
             "content": json.dumps(datos_dict, ensure_ascii=False, indent=4, default=_json_default),
         }
         token = str(cfg.get("apps_script_token", "")).strip()
+        if not token and not bool(cfg.get("permitir_sin_token")):
+            logger.error("Falta 'apps_script_token' en [drive]; escritura bloqueada para %s.", clave_ac)
+            _notificar("❌ Falta 'apps_script_token' en [drive] para autorizar el guardado en Google Drive.")
+            return False
         if token:
-            payload["token"] = token  # el Apps Script debe validarlo (ver instrucciones)
+            payload["token"] = token  # el Apps Script debe validarlo
         respuesta = requests.post(url, json=payload, timeout=60)
         if _guardado_exitoso(respuesta):
             return True
-        _notificar(f"❌ Error en el servidor de Google: {respuesta.text[:300]}")
+        logger.error("Apps Script devolvió HTTP %s al guardar %s: %s", respuesta.status_code, clave_ac, str(respuesta.text)[:300])
+        _notificar(f"❌ Error en el servidor de Google al guardar el balance (HTTP {respuesta.status_code}).")
         return False
     except (requests.RequestException, TypeError, ValueError):
         logger.exception("No se pudo guardar el balance %s en Drive", clave_ac)
+        _notificar("❌ No se pudo guardar el balance en Google Drive por un error de red o formato.")
         return False

@@ -1,27 +1,42 @@
+# Framework web (versión fijada por selectores CSS en utils/styles.py)
 streamlit==1.58.0
-pandas
-plotly
-fpdf
-google-api-python-client
-google-auth-httplib2
-google-auth-oauthlib
-geopandas
-streamlit-folium
-folium
-requests
-google-generativeai
-python-docx
-xlsxwriter
-openpyxl
-sentence-transformers
-scikit-learn
-numpy
-duckdb
-openai
-pyarrow
-pydeck
-rasterio
-matplotlib
-pykrige
-tabulate
-Pillow
+
+# Datos y análisis numérico
+pandas>=2.2,<4
+numpy>=1.26,<3
+scipy>=1.13,<2
+pyarrow>=18,<24
+duckdb>=1.1,<3
+
+# Visualización e imágenes
+plotly>=5.22,<7
+matplotlib>=3.8,<4
+Pillow>=10.4,<13
+
+# Geoespacial, SIG y geoestadística
+geopandas>=1.0,<2
+shapely>=2.0,<3
+pyproj>=3.6,<4
+pyogrio>=0.9,<1
+rasterio>=1.3,<2
+pykrige>=1.7,<2
+
+# Mapas interactivos y Vector Tiles (PMTiles)
+folium>=0.17,<2
+streamlit-folium>=0.22,<1
+branca>=0.7,<1
+jinja2>=3.1,<4
+
+# Reportes Office y formato de tablas
+python-docx>=1.1,<2
+xlsxwriter>=3.2,<4
+openpyxl>=3.1,<4
+tabulate>=0.9,<1
+
+# HTTP, Google Drive e IA (Groq vía SDK compatible OpenAI)
+requests>=2.31,<3
+urllib3>=2.0,<3
+google-api-python-client>=2.140,<3
+google-auth>=2.30,<3
+google-auth-httplib2>=0.2,<1
+openai>=1.50,<4

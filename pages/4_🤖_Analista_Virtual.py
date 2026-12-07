@@ -6,11 +6,16 @@ import plotly.express as px
 import duckdb
 import os
 import json
+import logging
 import re
+import threading
 import unicodedata
 import zipfile
-from openai import OpenAI
+from core.data_loader import DIRECTORIO_RAIZ, cargar_excel
+from core.ia_groq import crear_cliente_groq, obtener_modelo_activo_groq
 from utils.styles import inyectar_css_oficial, banner_institucional
+
+logger = logging.getLogger(__name__)
 
 inyectar_css_oficial()
 banner_institucional()
@@ -35,58 +40,37 @@ if col_btn.button("🧹 Limpiar Chat"):
     }]
     st.rerun()
 
+
+def _agregar_historial_ia(msg_nuevo: dict):
+    """Agrega un mensaje al historial acotándolo a 20 turnos y liberando objetos pesados."""
+    st.session_state.ui_history_groq.append(msg_nuevo)
+    if len(st.session_state.ui_history_groq) > 20:
+        st.session_state.ui_history_groq = st.session_state.ui_history_groq[-20:]
+    for _old_msg in st.session_state.ui_history_groq[:-6]:
+        if isinstance(_old_msg, dict):
+            _old_msg.pop("figura", None)
+            _old_msg.pop("dataframe", None)
+
 # ==========================================
 # 1. CONFIGURACIÓN DE IA DE ALTA PRECISIÓN (GROQ)
 # ==========================================
-api_key = st.secrets.get("GROQ_API_KEY", None)
+try:
+    api_key = st.secrets.get("GROQ_API_KEY", None)
+except Exception:
+    api_key = os.getenv("GROQ_API_KEY")
+
+if not api_key:
+    api_key = os.getenv("GROQ_API_KEY")
 
 if not api_key:
     st.error("❌ No se encontró la API Key de Groq en los secretos (.streamlit/secrets.toml).")
     st.stop()
 
-cliente_ia = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
+cliente_ia = crear_cliente_groq(api_key, timeout=30.0)
 
-@st.cache_resource(show_spinner="Verificando servidor de IA de alta precisión...")
+@st.cache_resource(ttl=3600, show_spinner="Verificando servidor de IA de alta precisión...")
 def obtener_modelo_activo():
-    try:
-        lista_cruda = cliente_ia.models.list().data
-        candidatos = [
-            m.id for m in lista_cruda 
-            if "whisper" not in m.id.lower() 
-            and "guard" not in m.id.lower() 
-            and "vision" not in m.id.lower() 
-            and "embed" not in m.id.lower()
-            and "safeguard" not in m.id.lower()
-            and "orpheus" not in m.id.lower()
-        ]
-        
-        # Priorizar modelos de mayor capacidad de razonamiento
-        def ranking_modelo(mid):
-            m = mid.lower()
-            if "120b" in m: return 0
-            if "70b" in m: return 1
-            if "llama-3.3" in m: return 2
-            if "qwen" in m and "27b" in m: return 3
-            if "27b" in m: return 4
-            if "20b" in m: return 5
-            if "llama-3.1" in m and "8b" in m: return 6
-            if "8b" in m: return 7
-            return 8
-
-        candidatos.sort(key=ranking_modelo)
-        for modelo_test in candidatos:
-            try:
-                cliente_ia.chat.completions.create(
-                    model=modelo_test,
-                    messages=[{"role": "user", "content": "1"}],
-                    max_tokens=2
-                )
-                return modelo_test
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return "openai/gpt-oss-120b"
+    return obtener_modelo_activo_groq(api_key, preferencia="analista", cliente=cliente_ia)
 
 MODELO = obtener_modelo_activo()
 st.caption(f"🟢 **Motor analítico activo:** `{MODELO}`")
@@ -94,6 +78,17 @@ st.caption(f"🟢 **Motor analítico activo:** `{MODELO}`")
 # ==========================================
 # 2. CARGA DE DATOS MULTI-TABLA (En Memoria y Resiliente)
 # ==========================================
+@st.cache_data(show_spinner=False, max_entries=1, ttl=3600)
+def _cargar_historico_veas():
+    """Lee DMA_VEAS.xlsx vía core/data_loader una vez por hora y evita I/O en cada mensaje del chat."""
+    try:
+        df = cargar_excel("DMA_VEAS.xlsx")
+        return df if df is not None else pd.DataFrame()
+    except Exception:
+        logger.warning("No se pudo leer DMA_VEAS.xlsx desde data_loader.", exc_info=True)
+        return pd.DataFrame()
+
+
 def cargar_datos_para_ia():
     df_actual = pd.DataFrame()
     
@@ -113,68 +108,55 @@ def cargar_datos_para_ia():
             except Exception:
                 df_actual = pd.DataFrame(datos_crudos)
 
-    # 2. Si está vacío, buscar archivo Excel suelto en temp_balances_oficial
-    if df_actual.empty:
-        carpeta_base = "temp_balances_oficial"
-        if os.path.exists(carpeta_base):
-            for root, dirs, files in os.walk(carpeta_base):
-                for file in files:
-                    if file.startswith("00_Resumen_Nacional") and file.endswith(".xlsx"):
-                        try:
-                            df_actual = pd.read_excel(os.path.join(root, file))
-                            if not df_actual.empty:
-                                break
-                        except Exception:
-                            pass
-                if not df_actual.empty:
-                    break
+    # 2. Si está vacío, buscar únicamente en la carpeta de la sesión actual (evita fuga entre usuarios)
+    sesion_id = str(st.session_state.get("sesion_id") or "").strip()
+    carpeta_sesion = (DIRECTORIO_RAIZ / "temp_balances_oficial" / sesion_id) if sesion_id else None
+    if df_actual.empty and carpeta_sesion and carpeta_sesion.is_dir():
+        for root, _dirs, files in os.walk(carpeta_sesion):
+            for file in files:
+                if file.startswith("00_Resumen_Nacional") and file.endswith(".xlsx"):
+                    try:
+                        df_actual = pd.read_excel(os.path.join(root, file))
+                        if not df_actual.empty:
+                            break
+                    except Exception:
+                        pass
+            if not df_actual.empty:
+                break
 
-    # 3. Si sigue vacío, buscar dentro de paquetes ZIP generados
-    if df_actual.empty:
-        carpeta_base = "temp_balances_oficial"
-        if os.path.exists(carpeta_base):
-            for root, dirs, files in os.walk(carpeta_base):
-                for file in files:
-                    if file.endswith(".zip"):
-                        try:
-                            ruta_zip = os.path.join(root, file)
-                            with zipfile.ZipFile(ruta_zip, 'r') as z:
-                                resumenes = [f for f in z.namelist() if "00_Resumen_Nacional" in f and f.endswith(".xlsx")]
-                                if resumenes:
-                                    with z.open(resumenes[0]) as arch_excel:
-                                        df_actual = pd.read_excel(arch_excel)
-                                        if not df_actual.empty:
-                                            break
-                        except Exception:
-                            pass
-                if not df_actual.empty:
-                    break
+    # 3. Si sigue vacío, buscar dentro de paquetes ZIP de la sesión actual
+    if df_actual.empty and carpeta_sesion and carpeta_sesion.is_dir():
+        for root, _dirs, files in os.walk(carpeta_sesion):
+            for file in files:
+                if file.endswith(".zip"):
+                    try:
+                        ruta_zip = os.path.join(root, file)
+                        with zipfile.ZipFile(ruta_zip, 'r') as z:
+                            resumenes = [f for f in z.namelist() if "00_Resumen_Nacional" in f and f.endswith(".xlsx")]
+                            if resumenes:
+                                with z.open(resumenes[0]) as arch_excel:
+                                    df_actual = pd.read_excel(arch_excel)
+                                    if not df_actual.empty:
+                                        break
+                    except Exception:
+                        pass
+            if not df_actual.empty:
+                break
 
     if df_actual.empty:
         st.warning("⚠️ Base de datos no encontrada en memoria ni en temporales. Ve a 'Reportes' y da clic en 'Escanear Drive y Generar Reporte' primero.")
         st.stop()
 
-    df_hist = pd.DataFrame()
-    try:
-        from core.data_loader import CARPETA_DATOS
-        ruta_hist = CARPETA_DATOS / "DMA_VEAS.xlsx"
-        if ruta_hist.exists():
-            df_hist = pd.read_excel(ruta_hist)
-    except Exception:
-        pass
-
+    df_hist = _cargar_historico_veas()
     return df_actual, df_hist
 
-df_maestro, df_historico = cargar_datos_para_ia()
 
-# ==========================================
-# 3. ETL EN TIEMPO REAL (Sanitización global)
-# ==========================================
 def limpiar_columna(col):
     col = ''.join(c for c in unicodedata.normalize('NFD', str(col)) if unicodedata.category(c) != 'Mn')
-    col = col.replace('Δ', 'Delta_').replace(' ', '_')
+    col = col.replace('Δ', 'Delta_').replace('∆', 'Delta_').replace(' ', '_')
     col = re.sub(r'[^a-zA-Z0-9_]', '', col)
     return re.sub(r'_+', '_', col).strip('_')
+
 
 def limpiar_texto_extremo(texto):
     if pd.isna(texto): return texto
@@ -182,46 +164,54 @@ def limpiar_texto_extremo(texto):
     t = ''.join(c for c in unicodedata.normalize('NFD', t) if unicodedata.category(c) != 'Mn')
     return t.strip()
 
-# PREPARAR TABLA MAESTRA (Actual)
-df_maestro = df_maestro.replace(["N/D", "nan", "NaN", "None", ""], np.nan)
-df_maestro.columns = [limpiar_columna(c) for c in df_maestro.columns]
 
-# Normalizar nombre de columna de Acuífero
-for c in list(df_maestro.columns):
-    if c.lower() in ['acuifero', 'acufero', 'nombre']:
-        df_maestro.rename(columns={c: 'Acuifero'}, inplace=True)
-        break
+@st.cache_data(show_spinner=False, max_entries=2, ttl=1800)
+def _preparar_tablas_ia_cache(df_actual_in: pd.DataFrame, df_hist_in: pd.DataFrame):
+    """Ejecuta el ETL de sanitización y tipado una sola vez por dataset."""
+    df_m = df_actual_in.replace(["N/D", "nan", "NaN", "None", ""], np.nan).copy()
+    df_m.columns = [limpiar_columna(c) for c in df_m.columns]
 
-for col_str in df_maestro.select_dtypes(include=['object', 'string']).columns:
-    if col_str != 'ruta_fisica': 
-        df_maestro[col_str] = df_maestro[col_str].apply(limpiar_texto_extremo)
+    for c in list(df_m.columns):
+        if c.lower() in ['acuifero', 'acufero', 'nombre']:
+            df_m.rename(columns={c: 'Acuifero'}, inplace=True)
+            break
 
-for col in df_maestro.columns:
-    if col not in ["Clave", "ESTADO", "Acuifero", "ruta_fisica"]:
-        df_maestro[col] = pd.to_numeric(df_maestro[col], errors='coerce')
+    for col_str in df_m.select_dtypes(include=['object', 'string']).columns:
+        if col_str != 'ruta_fisica':
+            df_m[col_str] = df_m[col_str].apply(limpiar_texto_extremo)
 
-if 'Clave' in df_maestro.columns:
-    df_maestro['Clave'] = df_maestro['Clave'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
+    for col in df_m.columns:
+        if col not in ["Clave", "ESTADO", "Acuifero", "ruta_fisica"]:
+            df_m[col] = pd.to_numeric(df_m[col], errors='coerce')
 
-lista_columnas_reales = ", ".join(df_maestro.columns)
+    if 'Clave' in df_m.columns:
+        df_m['Clave'] = df_m['Clave'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
 
-# PREPARAR TABLA HISTÓRICA
-lista_cols_historicas = "NO DISPONIBLE. EL USUARIO NO ACTIVÓ LA COMPARATIVA."
+    df_h = pd.DataFrame()
+    if not df_hist_in.empty:
+        df_h = df_hist_in.replace(["N/D", "nan", "NaN", "None", ""], np.nan).copy()
+        df_h.columns = [limpiar_columna(c) for c in df_h.columns]
+        if 'CLAVE' in df_h.columns:
+            df_h['CLAVE'] = df_h['CLAVE'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
+        elif 'Clave' in df_h.columns:
+            df_h['CLAVE'] = df_h['Clave'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
+
+        for col in df_h.columns:
+            if col not in ["CLAVE", "ESTADO", "ACUIFERO", "Acuifero"]:
+                df_h[col] = pd.to_numeric(df_h[col], errors='coerce')
+
+    return df_m, df_h
+
+
+df_maestro_raw, df_historico_raw = cargar_datos_para_ia()
+df_maestro, df_historico = _preparar_tablas_ia_cache(df_maestro_raw, df_historico_raw)
+lista_columnas_reales = ", ".join(c for c in df_maestro.columns if c != "ruta_fisica")
+
 if not df_historico.empty:
-    df_historico = df_historico.replace(["N/D", "nan", "NaN", "None", ""], np.nan)
-    df_historico.columns = [limpiar_columna(c) for c in df_historico.columns]
-    if 'CLAVE' in df_historico.columns:
-        df_historico['CLAVE'] = df_historico['CLAVE'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
-    elif 'Clave' in df_historico.columns:
-        df_historico['CLAVE'] = df_historico['Clave'].astype(str).str.replace(r'\.0$', '', regex=True).str.zfill(4)
-        
-    for col in df_historico.columns:
-        if col not in ["CLAVE", "ESTADO", "ACUIFERO", "Acuifero"]:
-            df_historico[col] = pd.to_numeric(df_historico[col], errors='coerce')
-            
     lista_cols_historicas = ", ".join(df_historico.columns)
     instruccion_historica = "Para comparar el año actual con un año histórico, une ambas tablas usando: `m.Clave = h.CLAVE`."
 else:
+    lista_cols_historicas = "NO DISPONIBLE. EL USUARIO NO ACTIVÓ LA COMPARATIVA."
     instruccion_historica = "PROHIBIDO usar df_historico y PROHIBIDO usar JOINs. La tabla histórica no está cargada. Si piden comparativas históricas no disponibles, indícalo claramente."
 
 # ==========================================
@@ -318,9 +308,9 @@ for msg in st.session_state.ui_history_groq:
         if "content" in msg and msg["content"]:
             st.markdown(msg["content"])
         if "dataframe" in msg:
-            st.dataframe(msg["dataframe"], use_container_width=True, hide_index=True)
+            st.dataframe(msg["dataframe"], width="stretch", hide_index=True)
         if "figura" in msg:
-            st.plotly_chart(msg["figura"], use_container_width=True)
+            st.plotly_chart(msg["figura"], width="stretch")
 
 if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones por Estado, o Abre el expediente 0101"):
     st.session_state.ui_history_groq.append({"role": "user", "content": prompt})
@@ -348,8 +338,12 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                         **kwargs_ia,
                         response_format={"type": "json_object"}
                     )
-                except Exception:
-                    response = cliente_ia.chat.completions.create(**kwargs_ia)
+                except Exception as exc_rf:
+                    err_txt = str(exc_rf).lower()
+                    if "response_format" in err_txt or "json_object" in err_txt or "json mode" in err_txt:
+                        response = cliente_ia.chat.completions.create(**kwargs_ia)
+                    else:
+                        raise
                 
                 respuesta_texto = response.choices[0].message.content.strip()
                 
@@ -385,7 +379,7 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                 # ==========================================
                 if accion == "conceptual":
                     st.markdown(mensaje)
-                    st.session_state.ui_history_groq.append({"role": "assistant", "content": mensaje})
+                    _agregar_historial_ia({"role": "assistant", "content": mensaje})
 
                 # ==========================================
                 # ACCIÓN 2: LEER EXPEDIENTE TÉCNICO
@@ -397,7 +391,7 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                     df_filtro = df_maestro[df_maestro['Clave'].astype(str) == clave_req]
                     if df_filtro.empty:
                         nom_busqueda = limpiar_texto_extremo(datos_ia.get("clave_acuifero", ""))
-                        df_filtro = df_maestro[df_maestro['Acuifero'].str.contains(nom_busqueda, na=False)]
+                        df_filtro = df_maestro[df_maestro['Acuifero'].str.contains(nom_busqueda, na=False, regex=False)]
                         if not df_filtro.empty:
                             clave_req = str(df_filtro.iloc[0]['Clave']).zfill(4)
                     
@@ -414,11 +408,12 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                             except Exception:
                                 archivo_crudo = None
 
-                        # Búsqueda alternativa en temporales
+                        # Búsqueda alternativa únicamente en temporales de la sesión actual
                         if not archivo_crudo:
-                            carpeta_base = "temp_balances_oficial"
-                            if os.path.exists(carpeta_base):
-                                for root, dirs, files in os.walk(carpeta_base):
+                            sesion_id = str(st.session_state.get("sesion_id") or "").strip()
+                            carpeta_sesion = (DIRECTORIO_RAIZ / "temp_balances_oficial" / sesion_id) if sesion_id else None
+                            if carpeta_sesion and carpeta_sesion.is_dir():
+                                for root, _dirs, files in os.walk(carpeta_sesion):
                                     for f in files:
                                         if f.startswith(f"{clave_req}_") and f.endswith(".json"):
                                             try:
@@ -464,7 +459,7 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                         )
                         texto_final = resp_auditor.choices[0].message.content
                         st.markdown(texto_final)
-                        st.session_state.ui_history_groq.append({"role": "assistant", "content": texto_final})
+                        _agregar_historial_ia({"role": "assistant", "content": texto_final})
                     else:
                         st.error(f"No se encontró el acuífero {clave_req} en la base de datos nacional.")
 
@@ -479,25 +474,175 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                     
                     if not query_sql or query_sql.lower() == "null":
                         st.stop()
-                        
-                    if any(cmd in query_sql.upper() for cmd in ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER"]):
-                        st.error("❌ Operación denegada. Solo se permiten consultas de lectura.")
+
+                    def _validar_sql_solo_lectura(sql_raw: str):
+                        """Valida que la consulta sea un único SELECT/WITH en memoria sin acceso externo."""
+                        s = (sql_raw or "").strip()
+                        if not s:
+                            return False, "", "Consulta SQL vacía."
+                        fuera_literales = []
+                        sin_comentarios = []
+                        i, n = 0, len(s)
+                        in_sq = in_dq = False
+                        while i < n:
+                            ch = s[i]
+                            nxt = s[i + 1] if i + 1 < n else ""
+                            if not in_sq and not in_dq:
+                                if ch == "-" and nxt == "-":
+                                    while i < n and s[i] != "\n":
+                                        i += 1
+                                    fuera_literales.append(" ")
+                                    sin_comentarios.append(" ")
+                                    continue
+                                if ch == "/" and nxt == "*":
+                                    end_c = s.find("*/", i + 2)
+                                    if end_c == -1:
+                                        return False, "", "Comentario SQL sin cerrar."
+                                    i = end_c + 2
+                                    fuera_literales.append(" ")
+                                    sin_comentarios.append(" ")
+                                    continue
+                                if ch == "'":
+                                    in_sq = True
+                                    fuera_literales.append(" ")
+                                    sin_comentarios.append(ch)
+                                    i += 1
+                                    continue
+                                if ch == '"':
+                                    in_dq = True
+                                    fuera_literales.append(" ")
+                                    sin_comentarios.append(ch)
+                                    i += 1
+                                    continue
+                                fuera_literales.append(ch)
+                                sin_comentarios.append(ch)
+                            elif in_sq:
+                                sin_comentarios.append(ch)
+                                if ch == "'" and nxt == "'":
+                                    sin_comentarios.append(nxt)
+                                    i += 2
+                                    continue
+                                if ch == "'":
+                                    in_sq = False
+                            elif in_dq:
+                                sin_comentarios.append(ch)
+                                if ch == '"' and nxt == '"':
+                                    sin_comentarios.append(nxt)
+                                    fuera_literales.append(" ")
+                                    i += 2
+                                    continue
+                                if ch == '"':
+                                    in_dq = False
+                                    fuera_literales.append(" ")
+                                else:
+                                    fuera_literales.append(ch)
+                            i += 1
+                        if in_sq or in_dq:
+                            return False, "", "Literal SQL sin cerrar."
+
+                        sin_lit = "".join(fuera_literales).strip()
+                        sql_sin_com = "".join(sin_comentarios).strip()
+                        if sin_lit.endswith(";"):
+                            sin_lit = sin_lit[:-1].rstrip()
+                        if sql_sin_com.endswith(";"):
+                            sql_sin_com = sql_sin_com[:-1].rstrip()
+                        if ";" in sin_lit:
+                            return False, "", "No se permiten múltiples sentencias SQL."
+
+                        tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sin_lit.upper())
+                        if not tokens or tokens[0] not in ("SELECT", "WITH"):
+                            return False, "", "Solo se permiten consultas SELECT de solo lectura."
+
+                        if re.search(r"\bCROSS\s+JOIN\b", sin_lit, re.IGNORECASE):
+                            return False, "", "No se permiten productos cartesianos (CROSS JOIN)."
+                        if re.search(
+                            r"\bFROM\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s+(?:AS\s+)?[A-Za-z_][A-Za-z0-9_]*)?\s*,",
+                            sin_lit,
+                            re.IGNORECASE,
+                        ):
+                            return False, "", "Usa JOIN ... ON explícito en lugar de múltiples tablas separadas por coma en FROM."
+
+                        prohibidos = {
+                            "DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "CREATE", "REPLACE",
+                            "TRUNCATE", "COPY", "ATTACH", "DETACH", "PRAGMA", "SET", "INSTALL",
+                            "LOAD", "EXPORT", "IMPORT", "CALL", "VACUUM", "MERGE", "GRANT",
+                            "REVOKE", "EXPLAIN", "DESCRIBE", "SHOW", "RECURSIVE",
+                            "READ_TEXT", "READ_BLOB", "READ_CSV", "READ_CSV_AUTO", "READ_JSON",
+                            "READ_JSON_AUTO", "READ_PARQUET", "READ_XLSX", "ST_READ", "EXCEL_SCAN",
+                            "PARQUET_SCAN", "PARQUET_METADATA", "PARQUET_SCHEMA", "SNIFF_CSV",
+                            "CSV_SCAN", "JSON_SCAN", "GLOB", "LS",
+                            "GETENV", "ENV", "CURRENT_SETTING", "CURRENT_QUERY", "QUERY", "VERSION",
+                            "INFORMATION_SCHEMA", "PG_CATALOG",
+                            "DUCKDB_SECRETS", "DUCKDB_SETTINGS", "DUCKDB_EXTENSIONS",
+                            "DUCKDB_TABLES", "DUCKDB_COLUMNS", "DUCKDB_VIEWS", "DUCKDB_DATABASES",
+                            "DUCKDB_TYPES", "DUCKDB_FUNCTIONS", "DUCKDB_KEYWORDS", "DUCKDB_MEMORY",
+                            "DUCKDB_TEMPORARY_FILES", "SQLITE_MASTER", "SQLITE_TEMP_MASTER",
+                            "PRAGMA_TABLE_INFO", "HTTP_GET", "ICEBERG_SCAN", "DELTA_SCAN",
+                            "PG_READ_FILE",
+                        }
+                        detectados = [
+                            t for t in tokens
+                            if t in prohibidos or t.startswith(("DUCKDB_", "PRAGMA_", "PG_"))
+                        ]
+                        if detectados:
+                            return False, "", f"Operación o función SQL no permitida: {detectados[0]}."
+                        # Validar que las llamadas tipo función pertenezcan a una lista blanca analítica
+                        _funcs_permitidas = {
+                            "COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "ABS", "SIGN",
+                            "POWER", "SQRT", "LOG", "LN", "EXP", "FLOOR", "CEIL",
+                            "GREATEST", "LEAST", "COALESCE", "NULLIF", "IFNULL",
+                            "CAST", "TRY_CAST", "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM",
+                            "SUBSTR", "SUBSTRING", "LENGTH", "REPLACE", "CONCAT",
+                            "SPLIT_PART", "STR_SPLIT", "STRING_AGG", "ANY_VALUE",
+                            "REGEXP_MATCHES", "ISNAN", "ISINF",
+                            "MEDIAN", "PERCENTILE_CONT", "STDDEV", "STDDEV_SAMP", "VARIANCE",
+                            "ROW_NUMBER", "RANK", "DENSE_RANK",
+                        }
+                        _sql_kw_antes_paren = {
+                            "SELECT", "FROM", "JOIN", "UNION", "INTERSECT", "EXCEPT",
+                            "BY", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "ON",
+                            "IN", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "WHERE",
+                            "HAVING", "OVER", "FILTER", "EXISTS", "DISTINCT", "ALL",
+                            "ANY", "VALUES", "LIKE", "ILIKE", "USING",
+                        }
+                        for m_fn in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", sin_lit):
+                            fn_u = m_fn.group(1).upper()
+                            if fn_u not in _funcs_permitidas and fn_u not in _sql_kw_antes_paren:
+                                return False, "", f"Función SQL no autorizada: {fn_u}."
+                        return True, sql_sin_com, ""
+
+                    sql_ok, sql_limpio, err_sql_val = _validar_sql_solo_lectura(query_sql)
+                    if not sql_ok:
+                        st.error(f"❌ Operación denegada. {err_sql_val}")
                         st.stop()
 
+                    con = None
+                    timer_abort = None
                     try:
                         con = duckdb.connect(database=':memory:')
-                        con.execute("PRAGMA memory_limit='500MB'")
-                        con.register('df_maestro', df_maestro)
+                        con.execute("PRAGMA memory_limit='256MB'")
+                        con.execute("PRAGMA threads=2")
+                        con.register('df_maestro', df_maestro.drop(columns=['ruta_fisica'], errors='ignore'))
                         if not df_historico.empty:
                             con.register('df_historico', df_historico)
-                            
-                        df_resultado = con.execute(query_sql).df()
-                        con.close()
+                        con.execute("SET enable_external_access = false")
+                        timer_abort = threading.Timer(8.0, con.interrupt)
+                        timer_abort.daemon = True
+                        timer_abort.start()
+                        sql_acotado = f"SELECT * FROM ({sql_limpio}) AS _conagua_q LIMIT 1000"
+                        df_resultado = con.execute(sql_acotado).df()
                     except Exception as e_sql:
-                        st.error(f"❌ Error al ejecutar SQL en DuckDB:\n`{query_sql}`")
-                        with st.expander("Ver detalle técnico"):
-                            st.code(str(e_sql))
+                        logger.warning("Error ejecutando consulta DuckDB: %s", e_sql)
+                        st.error("❌ No fue posible ejecutar la consulta generada sobre los datos en memoria.")
                         st.stop()
+                    finally:
+                        if timer_abort is not None:
+                            timer_abort.cancel()
+                        if con is not None:
+                            try:
+                                con.close()
+                            except Exception:
+                                pass
 
                     info_grafico = datos_ia.get("grafico", {})
                     
@@ -558,21 +703,19 @@ if prompt := st.chat_input("Ej: Top 10 acuíferos con peor déficit, Concesiones
                                 st.info(aviso_autocorreccion)
                                 msg_memoria["content"] += f"\n\n{aviso_autocorreccion}"
 
-                            st.plotly_chart(fig, use_container_width=True)
+                            st.plotly_chart(fig, width="stretch")
                             msg_memoria["figura"] = fig
                             
                         except Exception:
                             st.warning("⚠️ No se pudo renderizar el gráfico, pero aquí tienes los datos exactos:")
-                            st.dataframe(df_resultado, use_container_width=True, hide_index=True)
+                            st.dataframe(df_resultado, width="stretch", hide_index=True)
                             msg_memoria["dataframe"] = df_resultado
                     else:
-                        st.dataframe(df_resultado, use_container_width=True, hide_index=True)
+                        st.dataframe(df_resultado, width="stretch", hide_index=True)
                         msg_memoria["dataframe"] = df_resultado
 
-                    st.session_state.ui_history_groq.append(msg_memoria)
+                    _agregar_historial_ia(msg_memoria)
 
             except Exception as e:
-                import traceback
-                st.error(f"Lo siento, ocurrió un error técnico procesando la solicitud: {str(e)}")
-                with st.expander("Ver detalle técnico"):
-                    st.code(traceback.format_exc(), language="python")
+                logger.exception("Error procesando solicitud en Analista Virtual: %s", e)
+                st.error("❌ Ocurrió un error al procesar la solicitud. Intenta reformular la consulta.")

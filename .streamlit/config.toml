@@ -18,10 +18,10 @@ font = "sans serif"
 
 [client]
 # Ocultar errores crudos de python al usuario final
-showErrorDetails = true
+showErrorDetails = false
 
 [server]
 # Aumentar límite de subida para archivos pesados y evitar cortes de conexión
-maxUploadSize = 500
+maxUploadSize = 100
 enableStaticServing = true
-runOnSave = true
+runOnSave = false

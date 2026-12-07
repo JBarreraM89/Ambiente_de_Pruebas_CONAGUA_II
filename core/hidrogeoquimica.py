@@ -19,19 +19,19 @@ Funcionalidades:
 ===============================================================================
 """
 
+import logging
 import math
 import zipfile
-import tempfile
-import os
 import html
 import io
-import json
 import re
 import unicodedata
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
-import plotly.express as px
+
+from utils.formatters import sanear_df_excel as _sanear_df_excel
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 1. CONSTANTES HIDROGEOQUÍMICAS Y PESOS EQUIVALENTES
@@ -97,14 +97,16 @@ ALIAS_COLUMNAS = {
     'Muestra': ['MUESTRA', 'ID_MUESTRA', 'NOMBRE', 'SITIO', 'POZO', 'MANANTIAL', 'ID', 'ESTACION', 'CLAVE', 'IDENTIFICADOR'],
     'Tipo_Fuente': ['TIPO_FUENTE', 'TIPO', 'FUENTE', 'MATRIZ', 'ORIGEN', 'SUBTIPO'],
     'Fecha': ['FECHA', 'FECHA_MUESTREO', 'DATE', 'FECHA_TOMA', 'ANO', 'AÑO'],
-    'Latitud': ['LATITUD', 'LAT', 'Y', 'NORTH', 'NORTE'],
-    'Longitud': ['LONGITUD', 'LON', 'LNG', 'X', 'WEST', 'OESTE'],
-    'Elevacion': ['ELEVACION', 'ELEV', 'ALTITUD', 'COTA', 'MSNM', 'Z'],
+    'Latitud': ['LATITUD', 'LAT', 'Y', 'NORTH', 'NORTE', 'NORTE_UTM', 'UTM_Y'],
+    'Longitud': ['LONGITUD', 'LON', 'LNG', 'X', 'WEST', 'OESTE', 'ESTE', 'EAST', 'ESTE_UTM', 'UTM_X'],
+    'Elevacion': ['ELEVACION', 'ELEV', 'ALTITUD', 'COTA', 'MSNM', 'ELEVACION_MSNM', 'Z'],
     'Temp_C': ['TEMP', 'TEMPERATURA', 'TEMP_C', 'T_C', 'GRADOS_C'],
     'pH': ['PH', 'POTENCIAL_HIDROGENO', 'UPH'],
     'CE_uS_cm': ['CE', 'CONDUCTIVIDAD', 'CONDUCTIVIDAD_ELECTRICA', 'COND', 'CE_US_CM', 'COND_ELEC', 'EC'],
     'SDT_mg_L': ['SDT', 'TDS', 'SOLIDOS_DISUELTOS_TOTALES', 'SDT_MG_L', 'SOLIDOS_TOTALES_DISUELTOS'],
     'Dureza_mg_L': ['DUREZA', 'DUREZA_TOTAL', 'DUREZA_MG_L', 'DUREZA_CACO3', 'TH'],
+    'Turbiedad': ['TURBIEDAD', 'TURBIDEZ', 'TURBIDITY', 'TURB', 'TURBIEDAD_UNT', 'NTU', 'UNT'],
+    'Color': ['COLOR', 'COLOR_VERDADERO', 'COLOR_APARENTE', 'COLOR_PT_CO', 'PT_CO'],
     # Cationes
     'Ca_mg_L': ['CA', 'CALCIO', 'CA_MG_L', 'CA2', 'CA_DISUELTO', 'CALCIO_TOTAL', 'CA_MEQ', 'CA_MEQ_L'],
     'Mg_mg_L': ['MG', 'MAGNESIO', 'MG_MG_L', 'MG2', 'MG_DISUELTO', 'MAGNESIO_TOTAL', 'MG_MEQ', 'MG_MEQ_L'],
@@ -120,7 +122,11 @@ ALIAS_COLUMNAS = {
     'SO4_mg_L':  ['SO4', 'SULFATOS', 'SULFATO', 'SO4_MG_L', 'SULFATE', 'SO4_MEQ', 'SO4_MEQ_L'],
     'NO3_mg_L':  ['NO3', 'NITRATOS', 'NITRATO', 'NO3_MG_L', 'NITRATE'],
     'N_NO3_mg_L': ['N_NO3', 'N-NITRATOS', 'N_NITRATOS', 'NITROGENO_NITRATOS'],
+    'N_NO2_mg_L': ['N_NO2', 'NITRITOS', 'NITRITO', 'NO2', 'N-NITRITOS', 'N_NITRITOS', 'N_NO2_MG_L'],
+    'N_NH3_mg_L': ['N_NH3', 'AMONIACO', 'NITROGENO_AMONIACAL', 'NH3', 'NH4', 'N_NH3_MG_L'],
     'F_mg_L':    ['F', 'FLUORUROS', 'FLUORURO', 'F_MG_L', 'FLUOR'],
+    'Cianuros_mg_L': ['CIANUROS', 'CIANURO', 'CN', 'CIANUROS_TOTALES', 'CIANUROS_MG_L', 'CN_MG_L'],
+    'SAAM_mg_L': ['SAAM', 'MBAS', 'DETERGENTES', 'SURFACTANTES', 'TENSIOACTIVOS', 'SAAM_MG_L'],
     # Metales
     'As_mg_L': ['AS', 'ARSENICO', 'AS_TOTAL', 'AS_MG_L', 'ARSENICO_TOTAL'],
     'Pb_mg_L': ['PB', 'PLOMO', 'PB_TOTAL', 'PB_MG_L', 'PLOMO_TOTAL'],
@@ -141,7 +147,8 @@ ALIAS_COLUMNAS = {
 
 _TRACE_METAL_COLS = {
     'As_mg_L', 'Pb_mg_L', 'Cd_mg_L', 'Cr_mg_L', 'Hg_mg_L',
-    'Fe_mg_L', 'Mn_mg_L', 'Zn_mg_L', 'Al_mg_L', 'Ba_mg_L', 'Cu_mg_L', 'Ni_mg_L'
+    'Fe_mg_L', 'Mn_mg_L', 'Zn_mg_L', 'Al_mg_L', 'Ba_mg_L', 'Cu_mg_L', 'Ni_mg_L',
+    'F_mg_L', 'NO3_mg_L', 'N_NO3_mg_L', 'N_NO2_mg_L', 'N_NH3_mg_L', 'Cianuros_mg_L', 'SAAM_mg_L',
 }
 _BASE_MAJOR_ION_COLS = {
     'Ca_mg_L', 'Mg_mg_L', 'Na_mg_L', 'K_mg_L',
@@ -150,7 +157,7 @@ _BASE_MAJOR_ION_COLS = {
 _UNIT_SUFFIXES = (
     '_MG_L_CACO3', '_NMP_100_ML', '_UFC_100_ML', '_CACO3',
     '_MEQ_L', '_MCG_L', '_US_CM', '_S_CM', '_MG_L', '_UG_L',
-    '_MEQ', '_PPM', '_PPB', '_UNT', '_UPH'
+    '_MEQ', '_PPM', '_PPB', '_UNT', '_UPH', '_MSNM'
 )
 _QUAL_SUFFIXES = ('_DISUELTOS', '_DISUELTO', '_TOTALES', '_TOTAL')
 
@@ -166,28 +173,48 @@ def parse_concatenated_csv(raw_text):
     Detecta y fusiona tablas hidroquimicas concatenadas en un mismo archivo de texto/CSV
     (por ejemplo, cuando se exporta una tabla de cationes/aniones combinados y otra con el desglose de Na, K, HCO3, CO3).
     """
-    if not raw_text or not raw_text.strip():
+    if not raw_text:
+        return pd.DataFrame()
+    if isinstance(raw_text, (bytes, bytearray)):
+        raw_text = bytes(raw_text).decode("utf-8", errors="replace")
+    if not str(raw_text).strip():
         return pd.DataFrame()
 
-    lines = [l.strip() for l in raw_text.strip().splitlines() if l.strip()]
+    lines = [linea.strip() for linea in raw_text.strip().splitlines() if linea.strip()]
     if not lines:
         return pd.DataFrame()
 
+    # Detectar separador predominante en el encabezado/contenido (soporta ',', ';', '\t')
+    sep_detectado = ','
+    muestra_hdr = lines[:min(10, len(lines))]
+    conteos_sep = {sep: sum(ln.count(sep) for ln in muestra_hdr) for sep in (',', ';', '\t')}
+    if max(conteos_sep.values()) > 0:
+        sep_detectado = max(conteos_sep, key=conteos_sep.get)
+
+    _TOKENS_HDR = {'CA', 'NA', 'K', 'MG', 'CL', 'SO4', 'HCO3', 'CO3', 'ID', 'MUESTRA', 'PH', 'CE', 'SDT'}
     header_indices = []
     for idx, line in enumerate(lines):
-        parts = [p.strip() for p in line.split(',')]
-        matches = [p for p in parts if any(k in p.upper() for k in ['CA', 'NA', 'K', 'MG', 'CL', 'SO4', 'HCO3', 'CO3', 'ID'])]
+        parts = [p.strip() for p in line.split(sep_detectado)]
+        matches = []
+        for p in parts:
+            pn = normalizar_texto_col(p)
+            for suf in _UNIT_SUFFIXES:
+                if pn.endswith(suf):
+                    pn = pn[:-len(suf)]
+                    break
+            if pn in _TOKENS_HDR:
+                matches.append(pn)
         if len(matches) >= 3:
             header_indices.append(idx)
 
     if len(header_indices) <= 1:
-        return pd.read_csv(io.StringIO(raw_text))
+        return pd.read_csv(io.StringIO(raw_text), sep=sep_detectado)
 
     dfs = []
     for i, h_idx in enumerate(header_indices):
         end_idx = header_indices[i + 1] if i + 1 < len(header_indices) else len(lines)
         table_lines = lines[h_idx:end_idx]
-        df_sub = pd.read_csv(io.StringIO('\n'.join(table_lines)))
+        df_sub = pd.read_csv(io.StringIO('\n'.join(table_lines)), sep=sep_detectado)
         dfs.append(df_sub)
 
     if len(dfs) == 2 and len(dfs[0]) == len(dfs[1]):
@@ -198,23 +225,48 @@ def parse_concatenated_csv(raw_text):
                 df_merged[clean_col] = dfs[1][col].values
         return df_merged
 
-    return dfs[0]
+    return pd.concat(dfs, ignore_index=True)
 
 
 _RE_UG_L = re.compile(r'(?:^|_)(UG_L|UG|MCG_L|MCG|PPB)(?:_|$)')
 
-def mapear_dataframe_hidroquimico(df_raw):
+def _extraer_zona_utm_valor(val):
+    """Extrae un entero de zona UTM (1..60) desde valores como 14, '14N', 'Zona 12', 'EPSG:32613'."""
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).strip().upper()
+    if not s:
+        return None
+    m_epsg = re.search(r"32[67](\d{2})", s)
+    if m_epsg:
+        z = int(m_epsg.group(1))
+        return z if 1 <= z <= 60 else None
+    m_num = re.search(r"(?<!\d)(\d{1,2})(?!\d)", s)
+    if m_num:
+        z = int(m_num.group(1))
+        return z if 1 <= z <= 60 else None
+    return None
+
+
+def mapear_dataframe_hidroquimico(df_raw, zona_utm_default=None):
     """
     Toma un DataFrame crudo proveniente de Excel, CSV o tabla de laboratorio
     y normaliza sus columnas hacia los nombres canónicos estandarizados.
+    `zona_utm_default`: zona UTM (ej. 11..16) usada cuando el archivo trae coords UTM sin columna de zona.
     """
     if df_raw is None or df_raw.empty:
         return pd.DataFrame()
 
     df = df_raw.copy()
+    col_zona_utm = next(
+        (c for c in df.columns if normalizar_texto_col(c) in {"ZONA_UTM", "UTM_ZONA", "ZONA", "HUSO", "HUSO_UTM", "EPSG"}),
+        None,
+    )
+    zonas_utm_serie = df[col_zona_utm].apply(_extraer_zona_utm_valor) if col_zona_utm else pd.Series([None] * len(df), index=df.index)
     mapa_renombrado = {}
     canonicos_usados = set()
     cols_ug_l = set()
+    cols_meq_detectadas = set()
     meq_hits = 0
     mg_hits = 0
 
@@ -283,6 +335,7 @@ def mapear_dataframe_hidroquimico(df_raw):
             if matched_canon in _BASE_MAJOR_ION_COLS:
                 if 'MEQ' in c_norm:
                     meq_hits += 1
+                    cols_meq_detectadas.add(matched_canon)
                 elif 'MG_L' in c_norm or 'PPM' in c_norm:
                     mg_hits += 1
             if matched_canon in _TRACE_METAL_COLS and _RE_UG_L.search(c_norm):
@@ -295,6 +348,9 @@ def mapear_dataframe_hidroquimico(df_raw):
         unidad_col_detectada = 'meq_L'
     elif mg_hits > 0 and meq_hits == 0:
         unidad_col_detectada = 'mg_L'
+    elif meq_hits > 0 and mg_hits > 0:
+        # Columnas mixtas explícitas (unas en meq/L y otras en mg/L): homologar a mg/L
+        unidad_col_detectada = 'mg_L_mixto'
     else:
         unidad_col_detectada = 'auto'
 
@@ -303,7 +359,9 @@ def mapear_dataframe_hidroquimico(df_raw):
         primera_col = df.columns[0]
         df['Muestra'] = df[primera_col].astype(str)
 
-    cols_no_analiticas = {'Muestra', 'Tipo_Fuente', 'Fecha', '_unidad_col_detectada'}
+    cols_no_analiticas = {'Muestra', 'Tipo_Fuente', 'Fecha', '_unidad_col_detectada', '_zona_utm_usada', '_utm_sin_zona_explicita'}
+    if col_zona_utm:
+        cols_no_analiticas.add(col_zona_utm)
     cols_micro = {'E_Coli', 'Coliformes'}
 
     # Limpiar cadenas de texto numéricas, valores censurados ('< 0.010', 'Ausente', 'ND') y comas de miles
@@ -312,7 +370,8 @@ def mapear_dataframe_hidroquimico(df_raw):
             continue
         es_micro = (col in cols_micro)
         try:
-            if df[col].dtype == object or str(df[col].dtype) == 'string':
+            dtype_str = str(df[col].dtype).lower()
+            if df[col].dtype == object or dtype_str in ('str', 'string') or pd.api.types.is_string_dtype(df[col]):
                 def limpiar_num(v, _micro=es_micro):
                     if pd.isna(v):
                         return np.nan
@@ -326,15 +385,17 @@ def mapear_dataframe_hidroquimico(df_raw):
                         if v_str.startswith('<') or v_up in {'AUSENTE', 'ND', 'NO DETECTADO', 'NEGATIVO', 'AUS'}:
                             return 0.0
                     else:
-                        if v_up in {'ND', 'NO DETECTADO', 'CERO', 'AUSENTE'}:
+                        if v_up in {'CERO'}:
                             return 0.0
+                        if v_up in {'ND', 'NO DETECTADO', 'AUSENTE'}:
+                            return np.nan
                         if v_str.startswith('<'):
-                            m = re.search(r'[-+]?\d*\.?\d+', v_str.replace(',', ''))
+                            m = re.search(r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?', v_str.replace(',', ''))
                             if m:
                                 return float(m.group()) / 2.0  # Criterio estándar OMM/EPA: mitad del límite de detección
                             return np.nan
                     v_clean = v_str.replace(',', '')
-                    m = re.search(r'[-+]?\d*\.?\d+', v_clean)
+                    m = re.search(r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?', v_clean)
                     if m:
                         try:
                             return float(m.group())
@@ -352,6 +413,14 @@ def mapear_dataframe_hidroquimico(df_raw):
         if col_m in df.columns:
             df[col_m] = pd.to_numeric(df[col_m], errors='coerce') / 1000.0
 
+    # Si hubo mezcla explícita de columnas meq/L y mg/L, convertir solo las meq/L a mg/L
+    if unidad_col_detectada == 'mg_L_mixto':
+        for col_meq_mix in cols_meq_detectadas:
+            ion_key = col_meq_mix[:-5] if col_meq_mix.endswith('_mg_L') else col_meq_mix
+            if col_meq_mix in df.columns and ion_key in PESOS_EQUIVALENTES:
+                df[col_meq_mix] = pd.to_numeric(df[col_meq_mix], errors='coerce') * PESOS_EQUIVALENTES[ion_key]['eq_wt']
+        unidad_col_detectada = 'mg_L'
+
     # Eliminar filas completamente vacías en todas las columnas analíticas
     cols_analiticas = [c for c in df.columns if c not in cols_no_analiticas]
     if cols_analiticas:
@@ -360,7 +429,9 @@ def mapear_dataframe_hidroquimico(df_raw):
     if df.empty:
         return df
 
-    # Normalización geoespacial de coordenadas (UTM -> WGS84 y longitudes positivas en México)
+    # Normalización geoespacial de coordenadas (UTM con zona real -> WGS84 y longitudes positivas en México)
+    utm_sin_zona_explicita = False
+    zonas_usadas = set()
     if 'Latitud' in df.columns and 'Longitud' in df.columns:
         df['Latitud'] = pd.to_numeric(df['Latitud'], errors='coerce')
         df['Longitud'] = pd.to_numeric(df['Longitud'], errors='coerce')
@@ -368,20 +439,35 @@ def mapear_dataframe_hidroquimico(df_raw):
         if mask_utm.any():
             try:
                 from pyproj import Transformer
-                transformer = Transformer.from_crs("EPSG:32614", "EPSG:4326", always_xy=True)
-                lons_wgs, lats_wgs = transformer.transform(
-                    df.loc[mask_utm, 'Longitud'].values,
-                    df.loc[mask_utm, 'Latitud'].values
-                )
-                df.loc[mask_utm, 'Longitud'] = lons_wgs
-                df.loc[mask_utm, 'Latitud'] = lats_wgs
-            except Exception:
-                pass
+                zona_default_int = _extraer_zona_utm_valor(zona_utm_default)
+                zonas_filas = zonas_utm_serie.loc[mask_utm]
+                transformers_utm = {}
+                for idx_fila in df.index[mask_utm]:
+                    z_f = zonas_filas.get(idx_fila)
+                    if z_f is None:
+                        if zona_default_int is not None:
+                            z_f = zona_default_int
+                        else:
+                            z_f = 14
+                            utm_sin_zona_explicita = True
+                    z_int = int(z_f)
+                    zonas_usadas.add(z_int)
+                    tr = transformers_utm.get(z_int)
+                    if tr is None:
+                        tr = Transformer.from_crs(f"EPSG:{32600 + z_int}", "EPSG:4326", always_xy=True)
+                        transformers_utm[z_int] = tr
+                    lon_w, lat_w = tr.transform(float(df.at[idx_fila, 'Longitud']), float(df.at[idx_fila, 'Latitud']))
+                    df.at[idx_fila, 'Longitud'] = lon_w
+                    df.at[idx_fila, 'Latitud'] = lat_w
+            except Exception as exc_utm:
+                logger.warning("No se pudo transformar lote de coordenadas UTM a WGS84: %s", exc_utm)
         mask_pos_mx = df['Latitud'].between(14.0, 33.5) & df['Longitud'].between(86.0, 119.0)
         if mask_pos_mx.any():
             df.loc[mask_pos_mx, 'Longitud'] = -df.loc[mask_pos_mx, 'Longitud']
 
     df['_unidad_col_detectada'] = unidad_col_detectada
+    df['_zona_utm_usada'] = ",".join(str(z) for z in sorted(zonas_usadas)) if zonas_usadas else ""
+    df['_utm_sin_zona_explicita'] = utm_sin_zona_explicita
     return df
 
 # =============================================================================
@@ -591,9 +677,10 @@ def procesar_muestras_hidroquimicas(df_muestras, unidad_forzada=None, estimar_ce
     )
     
     no3_val = df['NO3_meq_L'].fillna(0.0) if 'NO3_meq_L' in df.columns else 0.0
+    f_val = df['F_meq_L'].fillna(0.0) if 'F_meq_L' in df.columns else 0.0
     df['Suma_Aniones_meq'] = np.where(
         has_hco3 & has_so4 & has_cl,
-        df['HCO3_meq_L'] + df['CO3_meq_L'].fillna(0.0) + df['Cl_meq_L'] + df['SO4_meq_L'] + no3_val,
+        df['HCO3_meq_L'] + df['CO3_meq_L'].fillna(0.0) + df['Cl_meq_L'] + df['SO4_meq_L'] + no3_val + f_val,
         np.nan
     )
 
@@ -863,6 +950,8 @@ def auditar_norma_127(df_muestras):
                     ph_evaluado = True
                     continue
                 ph_evaluado = True
+                if not math.isfinite(val_ph) or val_ph < 0.0:
+                    continue
                 total_evaluados += 1
                 if val_ph < 6.5:
                     no_conformes += 1
@@ -905,6 +994,9 @@ def auditar_norma_127(df_muestras):
             try:
                 val = float(val)
             except Exception:
+                continue
+
+            if not math.isfinite(val) or val < 0.0:
                 continue
 
             total_evaluados += 1
@@ -970,419 +1062,7 @@ def auditar_norma_127(df_muestras):
     }
     return resumen, df_res
 
-# =============================================================================
-# 5. DIAGRAMA DE PIPER INTERACTIVO (PLOTLY)
-# =============================================================================
-def generar_diagrama_piper(df_procesado):
-    """
-    Construye un Diagrama Trilineal de Piper de alta definición (OMM / UNESCO):
-      - Triángulo de Cationes (izquierda) con rejilla ternaria completa cada 20%.
-      - Triángulo de Aniones (derecha) con rejilla ternaria completa cada 20%.
-      - Diamante Central (rombo equilátero real) con los 4 campos hidrogeoquímicos sombreados.
-      - Ticks numéricos exteriores limpios (20, 40, 60, 80) y etiquetas de vértices.
-      - Puntos de muestras de alta visibilidad con halo de contraste y líneas trilineales.
-    """
-    fig = go.Figure()
 
-    h_tri = math.sqrt(3) / 2.0  # 0.866025
-    x_gap = 0.45
-    x_cat_orig = 0.0
-    x_an_orig = 1.0 + x_gap  # 1.45
-
-    # Vértices del Diamante Central (Rombo Equilátero de lados L=1.0)
-    # Altura vertical del rombo = 2 * h_tri = 1.73205
-    x_diam_bot, y_diam_bot = 1.225, h_tri
-    x_diam_left, y_diam_left = 0.725, 2.0 * h_tri
-    x_diam_right, y_diam_right = 1.725, 2.0 * h_tri
-    x_diam_top, y_diam_top = 1.225, 3.0 * h_tri
-    x_center, y_center = 1.225, 2.0 * h_tri
-
-    # Puntos medios de las aristas del Diamante
-    x_m_bl, y_m_bl = (x_diam_bot + x_diam_left) / 2.0, 1.5 * h_tri
-    x_m_br, y_m_br = (x_diam_bot + x_diam_right) / 2.0, 1.5 * h_tri
-    x_m_tl, y_m_tl = (x_diam_left + x_diam_top) / 2.0, 2.5 * h_tri
-    x_m_tr, y_m_tr = (x_diam_right + x_diam_top) / 2.0, 2.5 * h_tri
-
-    # 1. Sombreado de los 4 Cuadrantes del Diamante Central
-    # Cuadrante Sur: Bicarbonatada Cálcica/Magnésica (Recarga de Montaña)
-    fig.add_trace(go.Scatter(
-        x=[x_diam_bot, x_m_bl, x_center, x_m_br, x_diam_bot],
-        y=[y_diam_bot, y_m_bl, y_center, y_m_br, y_diam_bot],
-        fill='toself', fillcolor='rgba(2, 132, 199, 0.08)', line=dict(width=0),
-        hoverinfo='skip', showlegend=False
-    ))
-    # Cuadrante Norte: Clorurada Sódica (Salina Marina / Profunda)
-    fig.add_trace(go.Scatter(
-        x=[x_center, x_m_tl, x_diam_top, x_m_tr, x_center],
-        y=[y_center, y_m_tl, y_diam_top, y_m_tr, y_center],
-        fill='toself', fillcolor='rgba(220, 38, 38, 0.08)', line=dict(width=0),
-        hoverinfo='skip', showlegend=False
-    ))
-    # Cuadrante Oeste: Bicarbonatada Sódica (Intercambio Catiónico / Ablandamiento)
-    fig.add_trace(go.Scatter(
-        x=[x_m_bl, x_diam_left, x_m_tl, x_center, x_m_bl],
-        y=[y_m_bl, y_diam_left, y_m_tl, y_center, y_m_bl],
-        fill='toself', fillcolor='rgba(124, 58, 237, 0.08)', line=dict(width=0),
-        hoverinfo='skip', showlegend=False
-    ))
-    # Cuadrante Este: Sulfatada / Clorurada Cálcica (Disolución de Yeso)
-    fig.add_trace(go.Scatter(
-        x=[x_m_br, x_center, x_m_tr, x_diam_right, x_m_br],
-        y=[y_m_br, y_center, y_m_tr, y_diam_right, y_m_br],
-        fill='toself', fillcolor='rgba(217, 119, 6, 0.08)', line=dict(width=0),
-        hoverinfo='skip', showlegend=False
-    ))
-
-    # 2. Rejilla Ternaria Completa en Triángulo de Cationes (cada 20%)
-    for pct in [0.2, 0.4, 0.6, 0.8]:
-        # Horizontales (Mg constante)
-        y_h = pct * h_tri
-        x1_h = x_cat_orig + pct * 0.5
-        x2_h = x_cat_orig + 1.0 - pct * 0.5
-        fig.add_trace(go.Scatter(x=[x1_h, x2_h], y=[y_h, y_h], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-        # A 60° (Na+K constante)
-        fig.add_trace(go.Scatter(x=[x_cat_orig + pct, x_cat_orig + 0.5 + 0.5 * pct], y=[0.0, h_tri * (1.0 - pct)], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-        # A 120° (Ca constante)
-        fig.add_trace(go.Scatter(x=[x_cat_orig + 1.0 - pct, x_cat_orig + 0.5 - 0.5 * pct], y=[0.0, h_tri * (1.0 - pct)], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-
-    # 3. Rejilla Ternaria Completa en Triángulo de Aniones (cada 20%)
-    for pct in [0.2, 0.4, 0.6, 0.8]:
-        # Horizontales (SO4 constante)
-        y_h = pct * h_tri
-        x1_h = x_an_orig + pct * 0.5
-        x2_h = x_an_orig + 1.0 - pct * 0.5
-        fig.add_trace(go.Scatter(x=[x1_h, x2_h], y=[y_h, y_h], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-        # A 60° (Cl constante)
-        fig.add_trace(go.Scatter(x=[x_an_orig + pct, x_an_orig + 0.5 + 0.5 * pct], y=[0.0, h_tri * (1.0 - pct)], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-        # A 120° (HCO3 constante)
-        fig.add_trace(go.Scatter(x=[x_an_orig + 1.0 - pct, x_an_orig + 0.5 - 0.5 * pct], y=[0.0, h_tri * (1.0 - pct)], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-
-    # 4. Rejilla Interna en Diamante Central (cada 20%)
-    for pct in [0.2, 0.4, 0.6, 0.8]:
-        # Paralelas a arista inferior-izquierda (hacia superior-derecha)
-        x1_d = x_diam_bot + pct * (x_diam_right - x_diam_bot)
-        y1_d = y_diam_bot + pct * (y_diam_right - y_diam_bot)
-        x2_d = x_diam_left + pct * (x_diam_top - x_diam_left)
-        y2_d = y_diam_left + pct * (y_diam_top - y_diam_left)
-        fig.add_trace(go.Scatter(x=[x1_d, x2_d], y=[y1_d, y2_d], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-        # Paralelas a arista inferior-derecha (hacia superior-izquierda)
-        x3_d = x_diam_bot + pct * (x_diam_left - x_diam_bot)
-        y3_d = y_diam_bot + pct * (y_diam_left - y_diam_bot)
-        x4_d = x_diam_right + pct * (x_diam_top - x_diam_right)
-        y4_d = y_diam_right + pct * (y_diam_top - y_diam_right)
-        fig.add_trace(go.Scatter(x=[x3_d, x4_d], y=[y3_d, y4_d], mode='lines', line=dict(color='#e2e8f0', width=0.8), hoverinfo='skip', showlegend=False))
-
-    # 5. Bordes Perimetrales Estructurales
-    # Triángulo Cationes
-    fig.add_trace(go.Scatter(
-        x=[x_cat_orig, x_cat_orig + 1.0, x_cat_orig + 0.5, x_cat_orig],
-        y=[0.0, 0.0, h_tri, 0.0],
-        mode='lines', line=dict(color='#1e293b', width=2.2), hoverinfo='skip', showlegend=False
-    ))
-    # Triángulo Aniones
-    fig.add_trace(go.Scatter(
-        x=[x_an_orig, x_an_orig + 1.0, x_an_orig + 0.5, x_an_orig],
-        y=[0.0, 0.0, h_tri, 0.0],
-        mode='lines', line=dict(color='#1e293b', width=2.2), hoverinfo='skip', showlegend=False
-    ))
-    # Diamante Perímetro
-    fig.add_trace(go.Scatter(
-        x=[x_diam_bot, x_diam_right, x_diam_top, x_diam_left, x_diam_bot],
-        y=[y_diam_bot, y_diam_right, y_diam_top, y_diam_left, y_diam_bot],
-        mode='lines', line=dict(color='#1e293b', width=2.4), hoverinfo='skip', showlegend=False
-    ))
-    # Líneas divisorias medias del Diamante (50%)
-    fig.add_trace(go.Scatter(x=[x_diam_left, x_diam_right], y=[y_diam_left, y_diam_right], mode='lines', line=dict(color='#64748b', width=1.1, dash='dash'), hoverinfo='skip', showlegend=False))
-    fig.add_trace(go.Scatter(x=[x_diam_bot, x_diam_top], y=[y_diam_bot, y_diam_top], mode='lines', line=dict(color='#64748b', width=1.1, dash='dash'), hoverinfo='skip', showlegend=False))
-
-    # 6. Rotulación Pericial y Ticks Numéricos
-    anotaciones = [
-        # Vértices Cationes
-        dict(x=x_cat_orig - 0.05, y=-0.05, text="<b>Ca²⁺</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_cat_orig + 1.05, y=-0.05, text="<b>Na⁺+K⁺</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_cat_orig + 0.5, y=h_tri + 0.06, text="<b>Mg²⁺</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_cat_orig + 0.5, y=-0.11, text="<b>CATIONES (% meq/L)</b> →", showarrow=False, font=dict(color="#691C32", size=11.5)),
-        # Vértices Aniones
-        dict(x=x_an_orig - 0.05, y=-0.05, text="<b>HCO₃⁻+CO₃²⁻</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_an_orig + 1.05, y=-0.05, text="<b>Cl⁻</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_an_orig + 0.5, y=h_tri + 0.06, text="<b>SO₄²⁻</b>", showarrow=False, font=dict(color="#0f172a", size=13)),
-        dict(x=x_an_orig + 0.5, y=-0.11, text="← <b>ANIONES (% meq/L)</b>", showarrow=False, font=dict(color="#691C32", size=11.5)),
-        # Rotulación de Cuadrantes del Diamante
-        dict(x=x_diam_bot, y=y_diam_bot - 0.06, text="<b>Bicarbonatada Cálcica</b><br><span style='font-size:9.5px;color:#166534;'>Aguas de Recarga Fresca</span>", showarrow=False, font=dict(color="#166534", size=11)),
-        dict(x=x_diam_top, y=y_diam_top + 0.07, text="<b>Clorurada Sódica</b><br><span style='font-size:9.5px;color:#991b1b;'>Salina / Marina Profunda</span>", showarrow=False, font=dict(color="#991b1b", size=11)),
-        dict(x=x_diam_left - 0.08, y=y_diam_left, text="<b>Bicarbonatada Sódica</b><br><span style='font-size:9px;color:#6b21a8;'>Intercambio Catiónico</span>", showarrow=False, font=dict(color="#6b21a8", size=10), textangle=-45),
-        dict(x=x_diam_right + 0.08, y=y_diam_right, text="<b>Sulfatada Cálcica</b><br><span style='font-size:9px;color:#92400e;'>Disolución de Yeso</span>", showarrow=False, font=dict(color="#92400e", size=10), textangle=45),
-    ]
-
-    # Ticks numéricos discretos en bordes
-    for pct, txt in [(0.2, "20"), (0.4, "40"), (0.6, "60"), (0.8, "80")]:
-        anotaciones.append(dict(x=x_cat_orig + pct, y=-0.03, text=txt, showarrow=False, font=dict(color="#64748b", size=8.5)))
-        anotaciones.append(dict(x=x_an_orig + pct, y=-0.03, text=txt, showarrow=False, font=dict(color="#64748b", size=8.5)))
-
-    # 7. Proyección Trilineal de Muestras
-    colores_paleta = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
-
-    for idx, r in df_procesado.iterrows():
-        id_m = str(r.get('Muestra', f'M-{idx+1}'))
-        facies = str(r.get('Facies_Piper', 'N/D'))
-        color_pt = colores_paleta[idx % len(colores_paleta)]
-
-        ca = float(r.get('pct_Ca', 0.0))
-        mg = float(r.get('pct_Mg', 0.0))
-        na_k = float(r.get('pct_Na_K', 0.0))
-        cl = float(r.get('pct_Cl', 0.0))
-        so4 = float(r.get('pct_SO4', 0.0))
-        hco3 = float(r.get('pct_HCO3_CO3', 0.0))
-
-        # Cationes
-        xc = x_cat_orig + (na_k + 0.5 * mg) / 100.0
-        yc = (mg / 100.0) * h_tri
-        # Aniones (Estándar OMM: HCO3 a la izquierda, Cl a la derecha)
-        xa = x_an_orig + (cl + 0.5 * so4) / 100.0
-        ya = (so4 / 100.0) * h_tri
-
-        # Diamante Central Proyección Exacta
-        u_cat = na_k / 100.0
-        v_an = (cl + so4) / 100.0
-        xd = x_diam_bot + 0.5 * (v_an - u_cat)
-        yd = y_diam_bot + h_tri * (v_an + u_cat)
-
-        hover_txt = f"""
-        <b>🧪 Muestra:</b> {id_m}<br>
-        <b>Facies:</b> {facies}<br>
-        <b>Error Balance CBE:</b> {r.get('CBE_pct', 0.0):+.2f}% ({r.get('CBE_Calidad', '')})<br>
-        <b>SDT:</b> {r.get('SDT_mg_L', 0):,.1f} mg/L | <b>CE:</b> {r.get('CE_uS_cm', 0):,.0f} µS/cm<br>
-        <hr style='margin:4px 0;'>
-        <b>Cationes:</b> Ca²⁺={ca:.1f}%, Mg²⁺={mg:.1f}%, Na⁺+K⁺={na_k:.1f}%<br>
-        <b>Aniones:</b> HCO₃⁻={hco3:.1f}%, SO₄²⁻={so4:.1f}%, Cl⁻={cl:.1f}%
-        """
-
-        # Punto Cationes
-        fig.add_trace(go.Scatter(
-            x=[xc], y=[yc], mode='markers',
-            marker=dict(size=10, color=color_pt, line=dict(width=1.5, color='#0f172a')),
-            name=id_m, hovertext=hover_txt, hoverinfo='text',
-            legendgroup=id_m, showlegend=False
-        ))
-        # Punto Aniones
-        fig.add_trace(go.Scatter(
-            x=[xa], y=[ya], mode='markers',
-            marker=dict(size=10, color=color_pt, line=dict(width=1.5, color='#0f172a')),
-            hovertext=hover_txt, hoverinfo='text',
-            legendgroup=id_m, showlegend=False
-        ))
-        # Punto Diamante (con símbolo de diamante)
-        fig.add_trace(go.Scatter(
-            x=[xd], y=[yd], mode='markers',
-            marker=dict(size=12, color=color_pt, symbol='diamond', line=dict(width=1.5, color='#0f172a')),
-            name=f"{id_m} ({facies})",
-            hovertext=hover_txt, hoverinfo='text',
-            legendgroup=id_m, showlegend=True
-        ))
-        # Líneas trilineales de conexión
-        fig.add_trace(go.Scatter(
-            x=[xc, xd, xa], y=[yc, yd, ya], mode='lines',
-            line=dict(color=color_pt, width=1.1, dash='dot'),
-            hoverinfo='skip', legendgroup=id_m, showlegend=False
-        ))
-
-    fig.update_layout(
-        title=dict(text="<b>Diagrama Trilineal de Piper (OMM / UNESCO)</b>", font=dict(size=16, color="#1e293b"), x=0.5),
-        annotations=anotaciones,
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.25, 2.70]),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False, range=[-0.22, 3.0 * h_tri + 0.22], scaleanchor="x", scaleratio=1),
-        height=720,
-        plot_bgcolor='white',
-        paper_bgcolor='white',
-        margin=dict(t=50, b=40, l=30, r=30),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="center",
-            x=0.5,
-            font=dict(size=10.5),
-            bgcolor="rgba(255,255,255,0.92)",
-            bordercolor="#cbd5e1",
-            borderwidth=1
-        )
-    )
-    return fig
-
-
-
-
-# =============================================================================
-# 5.1 DIAGRAMA DE PIPER VECTORIAL D3.js / SVG (ALTA DEFINICIÓN CIENTÍFICA)
-# =============================================================================
-def generar_diagrama_piper_d3(df_procesado, *args, **kwargs):
-    """Genera el Diagrama de Piper vectorial D3.js con zoom, paneo, lupa y soporte de aislamiento."""
-    from core.hidro_d3_diagrams import generar_diagrama_piper_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def hex_or_rgb_to_rgba(c, alpha=0.45):
-    c = str(c).strip()
-    if c.startswith('#'):
-        c = c.lstrip('#')
-        if len(c) == 6:
-            r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
-            return f"rgba({r}, {g}, {b}, {alpha})"
-    elif c.startswith('rgb'):
-        nums = re.findall(r'\d+', c)
-        if len(nums) >= 3:
-            return f"rgba({nums[0]}, {nums[1]}, {nums[2]}, {alpha})"
-    return f"rgba(100, 100, 100, {alpha})"
-
-
-# =============================================================================
-# 6.1 DIAGRAMAS DE STIFF VECTORIAL D3.js / SVG MULTIMUESTRA
-# =============================================================================
-def generar_diagrama_stiff_d3(df_procesado, *args, **kwargs):
-    """Genera los diagramas poligonales de Stiff en D3.js con zoom de tarjetas."""
-    from core.hidro_d3_diagrams import generar_diagrama_stiff_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def generar_diagrama_schoeller_d3(df_procesado, *args, **kwargs):
-    """Genera el Diagrama semilogarítmico de Schöeller en D3.js con zoom y lupa."""
-    from core.hidro_d3_diagrams import generar_diagrama_schoeller_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def generar_diagrama_schoeller(df_procesado):
-    """
-    Gráfico semilogarítmico con la secuencia hidrogeoquímica de Chebotarev
-    y leyenda superior totalmente separada de los ejes.
-    """
-    fig = go.Figure()
-    iones_x = ["Ca²⁺", "Mg²⁺", "Na⁺+K⁺", "HCO₃⁻", "SO₄²⁻", "Cl⁻"]
-    colores = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
-
-    for idx, r in df_procesado.iterrows():
-        id_m = str(r.get('Muestra', f'M-{idx+1}'))
-        color_linea = colores[idx % len(colores)]
-
-        vals_y = [
-            max(0.001, float(r.get('Ca_meq_L', 0.001))),
-            max(0.001, float(r.get('Mg_meq_L', 0.001))),
-            max(0.001, float(r.get('Na_meq_L', 0) + r.get('K_meq_L', 0))),
-            max(0.001, float(r.get('HCO3_meq_L', 0.001) + r.get('CO3_meq_L', 0))),
-            max(0.001, float(r.get('SO4_meq_L', 0.001))),
-            max(0.001, float(r.get('Cl_meq_L', 0.001)))
-        ]
-
-        hover_txt = f"<b>🧪 {id_m}</b><br>" + "<br>".join([f"{ion}: {v:.2f} meq/L" for ion, v in zip(iones_x, vals_y)])
-
-        fig.add_trace(go.Scatter(
-            x=iones_x, y=vals_y,
-            mode='lines+markers',
-            name=id_m,
-            line=dict(color=color_linea, width=2.2),
-            marker=dict(size=8, color=color_linea),
-            hovertext=hover_txt,
-            hoverinfo='text'
-        ))
-
-    fig.update_layout(
-        title=dict(text="<b>Perfil Semilogarítmico de Schöeller-Berkaloff</b>", font=dict(size=15, color="#1e293b")),
-        xaxis=dict(title="Secuencia Geoquímica (Chebotarev)", showgrid=True, gridcolor='#e2e8f0'),
-        yaxis=dict(title="Concentración Iónica (meq/L)", type="log", showgrid=True, gridcolor='#e2e8f0'),
-        height=520,
-        plot_bgcolor='white',
-        paper_bgcolor='white',
-        margin=dict(t=65, b=60, l=55, r=25),
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="center", x=0.5, font=dict(size=10.5))
-    )
-    return fig
-
-
-# =============================================================================
-# 8. DIAGRAMAS AGRÍCOLAS (WILCOX Y USSL RIVERSIDE)
-# =============================================================================
-
-
-# =============================================================================
-# 8.1 DIAGRAMA DE WILCOX VECTORIAL D3.js / SVG (APTITUD PARA RIEGO)
-# =============================================================================
-def generar_diagrama_wilcox_d3(df_procesado, *args, **kwargs):
-    """Genera el Diagrama de Wilcox en D3.js con zoom y lupa."""
-    from core.hidro_d3_diagrams import generar_diagrama_wilcox_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def generar_diagrama_riverside_d3(df_procesado, *args, **kwargs):
-    """Genera el Diagrama de Riverside (USSL) en D3.js con zoom y lupa."""
-    from core.hidro_d3_diagrams import generar_diagrama_riverside_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def generar_diagrama_gibbs_d3(df_procesado, *args, **kwargs):
-    """Genera los Diagramas de Gibbs en D3.js con zoom y lupa."""
-    from core.hidro_d3_diagrams import generar_diagrama_gibbs_d3 as _impl
-    return _impl(df_procesado, *args, **kwargs)
-
-
-def generar_diagrama_gibbs(df_procesado):
-    """
-    Diagrama de Gibbs: Cationes y Aniones vs SDT (mg/L).
-    """
-    from plotly.subplots import make_subplots
-    fig = make_subplots(
-        rows=1, cols=2,
-        subplot_titles=["<b>Cationes: (Na⁺+K⁺)/(Na⁺+K⁺+Ca²⁺)</b>", "<b>Aniones: Cl⁻/(Cl⁻+HCO₃⁻)</b>"],
-        horizontal_spacing=0.12
-    )
-
-    for col_i in [1, 2]:
-        fig.add_shape(type="rect", x0=0.5, y0=10, x1=1.0, y1=80, fillcolor="rgba(59, 130, 246, 0.12)", line=dict(width=0), row=1, col=col_i)
-        fig.add_annotation(x=0.75, y=30, text="Dominancia de<br>Precipitación (Lluvia)", showarrow=False, font=dict(size=9.5, color="#1d4ed8"), row=1, col=col_i)
-
-        fig.add_shape(type="rect", x0=0.05, y0=100, x1=0.55, y1=1000, fillcolor="rgba(34, 197, 94, 0.12)", line=dict(width=0), row=1, col=col_i)
-        fig.add_annotation(x=0.30, y=350, text="Dominancia de<br>Interacción Agua-Roca", showarrow=False, font=dict(size=9.5, color="#15803d"), row=1, col=col_i)
-
-        fig.add_shape(type="rect", x0=0.55, y0=1000, x1=1.0, y1=10000, fillcolor="rgba(239, 68, 68, 0.12)", line=dict(width=0), row=1, col=col_i)
-        fig.add_annotation(x=0.78, y=3500, text="Dominancia de<br>Evaporación / Salinidad", showarrow=False, font=dict(size=9.5, color="#b91c1c"), row=1, col=col_i)
-
-    colores = ["#0284c7", "#16a34a", "#dc2626", "#ea580c", "#7c3aed", "#0891b2", "#d97706", "#4f46e5"]
-    for idx, r in df_procesado.iterrows():
-        id_m = str(r.get('Muestra', f'M-{idx+1}'))
-        sdt = float(r.get('SDT_mg_L', 100.0) if pd.notna(r.get('SDT_mg_L')) else 100.0)
-        sdt = max(10.0, sdt)
-        g_cat = float(r.get('Gibbs_Cationes', np.nan))
-        g_an = float(r.get('Gibbs_Aniones', np.nan))
-        color_pt = colores[idx % len(colores)]
-
-        if pd.notna(g_cat):
-            fig.add_trace(go.Scatter(
-                x=[g_cat], y=[sdt], mode='markers',
-                marker=dict(size=10, color=color_pt, line=dict(width=1.5, color='#0f172a')),
-                name=id_m, hovertext=f"<b>🧪 {id_m}</b><br>Gibbs Cat: {g_cat:.2f}<br>SDT: {sdt:,.0f} mg/L", hoverinfo='text',
-                legendgroup=id_m, showlegend=True
-            ), row=1, col=1)
-
-        if pd.notna(g_an):
-            fig.add_trace(go.Scatter(
-                x=[g_an], y=[sdt], mode='markers',
-                marker=dict(size=10, color=color_pt, line=dict(width=1.5, color='#0f172a')),
-                hovertext=f"<b>🧪 {id_m}</b><br>Gibbs An: {g_an:.2f}<br>SDT: {sdt:,.0f} mg/L", hoverinfo='text',
-                legendgroup=id_m, showlegend=False
-            ), row=1, col=2)
-
-    fig.update_xaxes(title="Relación Na⁺ / (Na⁺ + Ca²⁺)", range=[0, 1.0], row=1, col=1)
-    fig.update_xaxes(title="Relación Cl⁻ / (Cl⁻ + HCO₃⁻)", range=[0, 1.0], row=1, col=2)
-    fig.update_yaxes(title="Sólidos Disueltos Totales (SDT, mg/L)", type="log", range=[1, 4], row=1, col=1)
-    fig.update_yaxes(type="log", range=[1, 4], row=1, col=2)
-
-    fig.update_layout(
-        title=dict(text="<b>Diagramas de Gibbs - Identificación del Proceso Hidrogeoquímico Rector</b>", font=dict(size=15, color="#1e293b")),
-        height=540,
-        plot_bgcolor='white',
-        paper_bgcolor='white',
-        margin=dict(t=65, b=60, l=55, r=30),
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="center", x=0.5, font=dict(size=10))
-    )
-    return fig
 # =============================================================================
 # 10. GENERADOR DE PLANTILLA EXCEL OFICIAL (.XLSX)
 # =============================================================================
@@ -1498,7 +1178,7 @@ def generar_plantilla_excel_hidroquimica():
                 'CO3_mg_L': 0.0,
                 'Cl_mg_L': 125.0,
                 'SO4_mg_L': 220.0,
-                'NO3_mg_L': 14.2,  # Excede nitratos
+                'NO3_mg_L': 52.0,  # Excede nitratos (LMP 45.0 mg/L)
                 'F_mg_L': 1.65,   # Excede fluoruros
                 'As_mg_L': 0.015,  # Excede arsénico
                 'Pb_mg_L': 0.008,
@@ -1543,7 +1223,14 @@ def generar_kmz_hidrogeoquimico(df_procesado, df_auditoria=None, clave_ac="Acuif
     if 'Latitud' not in df_procesado.columns or 'Longitud' not in df_procesado.columns:
         return b""
 
-    df_geo = df_procesado.dropna(subset=['Latitud', 'Longitud']).copy()
+    df_geo = df_procesado.copy()
+    df_geo['Latitud'] = pd.to_numeric(df_geo['Latitud'], errors='coerce')
+    df_geo['Longitud'] = pd.to_numeric(df_geo['Longitud'], errors='coerce')
+    df_geo = df_geo[
+        np.isfinite(df_geo['Latitud']) & np.isfinite(df_geo['Longitud'])
+        & df_geo['Latitud'].between(-90.0, 90.0)
+        & df_geo['Longitud'].between(-180.0, 180.0)
+    ].copy()
     if df_geo.empty:
         return b""
 
@@ -1556,13 +1243,24 @@ def generar_kmz_hidrogeoquimico(df_procesado, df_auditoria=None, clave_ac="Acuif
     alt_range = max(14000, int(diag_km * 2500))
 
     if 'Estatus_NOM127' not in df_geo.columns and df_auditoria is not None and not df_auditoria.empty:
-        df_geo = df_geo.merge(df_auditoria[['Muestra', 'Estatus_NOM127', 'Parametros_Excedidos', 'Parametros_Alerta']], on='Muestra', how='left')
+        cols_aud = [c for c in ['Estatus_NOM127', 'Parametros_Excedidos', 'Parametros_Alerta'] if c in df_auditoria.columns]
+        if df_geo.index.isin(df_auditoria.index).all():
+            df_geo[cols_aud] = df_auditoria.reindex(df_geo.index)[cols_aud]
+        else:
+            claves_m = ['Muestra', 'Fecha'] if ('Fecha' in df_geo.columns and 'Fecha' in df_auditoria.columns) else ['Muestra']
+            aud_dedup = df_auditoria[claves_m + cols_aud].drop_duplicates(subset=claves_m, keep='first')
+            df_geo = df_geo.merge(aud_dedup, on=claves_m, how='left')
 
+    def _kml_cdata(html_fragment):
+        seguro = str(html_fragment or "").replace("]]>", "]]]]><![CDATA[>")
+        return f"<![CDATA[{seguro}]]>"
+
+    clave_esc = html.escape(str(clave_ac))
     kml = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<kml xmlns="http://www.opengis.net/kml/2.2">',
         '<Document>',
-        f'  <name>Análisis Hidrogeoquímico - {html.escape(str(nom_ac))} ({clave_ac})</name>',
+        f'  <name>Análisis Hidrogeoquímico - {html.escape(str(nom_ac))} ({clave_esc})</name>',
         '  <open>1</open>',
         '  <LookAt>',
         f'    <longitude>{c_lon:.6f}</longitude>',
@@ -1586,50 +1284,75 @@ def generar_kmz_hidrogeoquimico(df_procesado, df_auditoria=None, clave_ac="Acuif
         geom = geojson_delim['geometry']
         kml.append('  <Folder><name>1. Límite Oficial del Acuífero</name>')
         kml.append('    <Placemark>')
-        kml.append(f'      <name>Polígono Oficial ({clave_ac})</name>')
+        kml.append(f'      <name>Polígono Oficial ({clave_esc})</name>')
         kml.append('      <Style><LineStyle><color>ff321c69</color><width>2.5</width></LineStyle><PolyStyle><color>22321c69</color><fill>1</fill><outline>1</outline></PolyStyle></Style>')
-        if geom['type'] == 'Polygon':
-            coords_str = " ".join([f"{c[0]},{c[1]},0" for c in geom['coordinates'][0]])
-            kml.append(f'      <Polygon><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>{coords_str}</coordinates></LinearRing></outerBoundaryIs></Polygon>')
-        elif geom['type'] == 'MultiPolygon':
+        def _polygon_kml(rings, indent="      "):
+            outer_str = " ".join(f"{c[0]},{c[1]},0" for c in rings[0])
+            partes = [
+                f"{indent}<Polygon><altitudeMode>clampToGround</altitudeMode>"
+                f"<outerBoundaryIs><LinearRing><coordinates>{outer_str}</coordinates></LinearRing></outerBoundaryIs>"
+            ]
+            for hole in rings[1:]:
+                hole_str = " ".join(f"{c[0]},{c[1]},0" for c in hole)
+                partes.append(f"{indent}<innerBoundaryIs><LinearRing><coordinates>{hole_str}</coordinates></LinearRing></innerBoundaryIs>")
+            partes.append(f"{indent}</Polygon>")
+            return "".join(partes)
+
+        if geom['type'] == 'Polygon' and geom.get('coordinates'):
+            kml.append(_polygon_kml(geom['coordinates'], "      "))
+        elif geom['type'] == 'MultiPolygon' and geom.get('coordinates'):
             kml.append('      <MultiGeometry>')
             for poly in geom['coordinates']:
-                coords_str = " ".join([f"{c[0]},{c[1]},0" for c in poly[0]])
-                kml.append(f'        <Polygon><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>{coords_str}</coordinates></LinearRing></outerBoundaryIs></Polygon>')
+                if poly:
+                    kml.append(_polygon_kml(poly, "        "))
             kml.append('      </MultiGeometry>')
         kml.append('    </Placemark>')
         kml.append('  </Folder>')
+
+    def _fmt_kmz(row_obj, col_name, fmt_spec, fallback="N/D"):
+        val = row_obj.get(col_name, np.nan)
+        try:
+            f_val = float(val)
+            if not math.isfinite(f_val):
+                return fallback
+            return format(f_val, fmt_spec)
+        except (TypeError, ValueError):
+            return fallback
 
     # Carpeta Facies
     kml.append('  <Folder><name>2. Muestras por Facies Hidroquímica (Piper)</name>')
     for _, r in df_geo.iterrows():
         id_m = html.escape(str(r.get('Muestra', 'Muestra')))
         facies = str(r.get('Facies_Piper', 'N/D'))
+        facies_esc = html.escape(facies)
+        fuente_esc = html.escape(str(r.get('Tipo_Fuente', 'Captación')))
+        cbe_cal_esc = html.escape(str(r.get('CBE_Calidad', '')))
+        clasif_ras_esc = html.escape(str(r.get('Clasif_RAS', '')))
         lat = float(r['Latitud'])
         lon = float(r['Longitud'])
         s_id = "#est-bic-ca" if "Bicarbonatada Cálcica" in facies else ("#est-clor-na" if "Clorurada Sódica" in facies else "#est-fac-gral")
 
-        desc = f"""<![CDATA[
+        desc = _kml_cdata(f"""
         <div style="font-family: Arial, sans-serif; font-size: 12px; color: #1e293b; max-width: 320px;">
           <div style="background: #691C32; color: white; padding: 6px 10px; font-weight: bold; border-radius: 4px 4px 0 0;">
-            🧪 {id_m} ({r.get('Tipo_Fuente', 'Captación')})
+            🧪 {id_m} ({fuente_esc})
           </div>
           <div style="padding: 8px; border: 1px solid #cbd5e1; border-top: none; background: #ffffff;">
-            <b>Facies Piper:</b> <span style="color:#691C32; font-weight:bold;">{facies}</span><br>
-            <b>Balance Iónico (CBE):</b> {r.get('CBE_pct', 0.0):+.2f}% ({r.get('CBE_Calidad', '')})<br>
-            <b>SDT:</b> {r.get('SDT_mg_L', 0):,.1f} mg/L | <b>CE:</b> {r.get('CE_uS_cm', 0):,.0f} µS/cm<br>
-            <b>Dureza Total:</b> {r.get('Dureza_mg_L', 0):,.1f} mg/L CaCO₃<br>
+            <b>Facies Piper:</b> <span style="color:#691C32; font-weight:bold;">{facies_esc}</span><br>
+            <b>Balance Iónico (CBE):</b> {_fmt_kmz(r, 'CBE_pct', '+.2f')}% ({cbe_cal_esc})<br>
+            <b>SDT:</b> {_fmt_kmz(r, 'SDT_mg_L', ',.1f')} mg/L | <b>CE:</b> {_fmt_kmz(r, 'CE_uS_cm', ',.0f')} µS/cm<br>
+            <b>Dureza Total:</b> {_fmt_kmz(r, 'Dureza_mg_L', ',.1f')} mg/L CaCO₃<br>
             <hr style="border:0; border-top:1px dashed #cbd5e1; margin:6px 0;">
-            <b>Cationes (mg/L):</b> Ca={r.get('Ca_mg_L', 0):.1f}, Mg={r.get('Mg_mg_L', 0):.1f}, Na={r.get('Na_mg_L', 0):.1f}, K={r.get('K_mg_L', 0):.1f}<br>
-            <b>Aniones (mg/L):</b> HCO₃={r.get('HCO3_mg_L', 0):.1f}, Cl={r.get('Cl_mg_L', 0):.1f}, SO₄={r.get('SO4_mg_L', 0):.1f}<br>
+            <b>Cationes (mg/L):</b> Ca={_fmt_kmz(r, 'Ca_mg_L', '.1f')}, Mg={_fmt_kmz(r, 'Mg_mg_L', '.1f')}, Na={_fmt_kmz(r, 'Na_mg_L', '.1f')}, K={_fmt_kmz(r, 'K_mg_L', '.1f')}<br>
+            <b>Aniones (mg/L):</b> HCO₃={_fmt_kmz(r, 'HCO3_mg_L', '.1f')}, Cl={_fmt_kmz(r, 'Cl_mg_L', '.1f')}, SO₄={_fmt_kmz(r, 'SO4_mg_L', '.1f')}<br>
             <hr style="border:0; border-top:1px dashed #cbd5e1; margin:6px 0;">
-            <b>Riego:</b> RAS={r.get('RAS', 0):.2f} ({r.get('Clasif_RAS', '')}) | CSR={r.get('CSR', 0):+.2f} meq/L
+            <b>Riego:</b> RAS={_fmt_kmz(r, 'RAS', '.2f')} ({clasif_ras_esc}) | CSR={_fmt_kmz(r, 'CSR', '+.2f')} meq/L
           </div>
         </div>
-        ]]>"""
+        """)
 
         kml.append('    <Placemark>')
-        kml.append(f'      <name>{id_m} - {html.escape(facies)}</name>')
+        kml.append(f'      <name>{id_m} - {facies_esc}</name>')
         kml.append(f'      <styleUrl>{s_id}</styleUrl>')
         kml.append(f'      <description>{desc}</description>')
         kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon:.6f},{lat:.6f},0</coordinates></Point>')
@@ -1641,7 +1364,8 @@ def generar_kmz_hidrogeoquimico(df_procesado, df_auditoria=None, clave_ac="Acuif
     for _, r in df_geo.iterrows():
         id_m = html.escape(str(r.get('Muestra', 'Muestra')))
         estatus = str(r.get('Estatus_NOM127', 'N/D'))
-        exc = str(r.get('Parametros_Excedidos', 'Ninguno'))
+        estatus_esc = html.escape(estatus)
+        exc_esc = html.escape(str(r.get('Parametros_Excedidos', 'Ninguno')))
         lat = float(r['Latitud'])
         lon = float(r['Longitud'])
 
@@ -1655,25 +1379,25 @@ def generar_kmz_hidrogeoquimico(df_procesado, df_auditoria=None, clave_ac="Acuif
             s_id = "#est-conf"
             color_badge = "#166534"
 
-        desc = f"""<![CDATA[
+        desc = _kml_cdata(f"""
         <div style="font-family: Arial, sans-serif; font-size: 12px; color: #1e293b; max-width: 320px;">
           <div style="background: {color_badge}; color: white; padding: 6px 10px; font-weight: bold; border-radius: 4px 4px 0 0;">
             🚨 {id_m} - Dictamen NOM-127-SSA1-2021
           </div>
           <div style="padding: 8px; border: 1px solid #cbd5e1; border-top: none; background: #ffffff;">
-            <b>Dictamen Sanitario:</b> <span style="color:{color_badge}; font-weight:bold;">{estatus}</span><br>
-            <b>Parámetros Fuera de Norma:</b> <span style="color:#b91c1c;">{exc}</span><br>
+            <b>Dictamen Sanitario:</b> <span style="color:{color_badge}; font-weight:bold;">{estatus_esc}</span><br>
+            <b>Parámetros Fuera de Norma:</b> <span style="color:#b91c1c;">{exc_esc}</span><br>
             <hr style="border:0; border-top:1px dashed #cbd5e1; margin:6px 0;">
-            <b>Arsénico:</b> {r.get('As_mg_L', 0):.4f} mg/L (LMP 0.010)<br>
-            <b>Fluoruros:</b> {r.get('F_mg_L', 0):.2f} mg/L (LMP 1.5)<br>
-            <b>Hierro:</b> {r.get('Fe_mg_L', 0):.3f} mg/L (LMP 0.300)<br>
-            <b>E. coli:</b> {r.get('E_Coli', 0)} NMP/100 mL (LMP 0)<br>
+            <b>Arsénico:</b> {_fmt_kmz(r, 'As_mg_L', '.4f')} mg/L (LMP 0.010)<br>
+            <b>Fluoruros:</b> {_fmt_kmz(r, 'F_mg_L', '.2f')} mg/L (LMP 1.5)<br>
+            <b>Hierro:</b> {_fmt_kmz(r, 'Fe_mg_L', '.3f')} mg/L (LMP 0.300)<br>
+            <b>E. coli:</b> {_fmt_kmz(r, 'E_Coli', '.1f')} NMP/100 mL (LMP 0)<br>
           </div>
         </div>
-        ]]>"""
+        """)
 
         kml.append('    <Placemark>')
-        kml.append(f'      <name>{id_m} - {html.escape(estatus)}</name>')
+        kml.append(f'      <name>{id_m} - {estatus_esc}</name>')
         kml.append(f'      <styleUrl>{s_id}</styleUrl>')
         kml.append(f'      <description>{desc}</description>')
         kml.append(f'      <Point><altitudeMode>clampToGround</altitudeMode><coordinates>{lon:.6f},{lat:.6f},0</coordinates></Point>')
@@ -1706,12 +1430,25 @@ def generar_shapefile_hidrogeoquimico(df_procesado, df_auditoria=None, nombre_ba
     if 'Latitud' not in df_procesado.columns or 'Longitud' not in df_procesado.columns:
         return b""
 
-    df_geo = df_procesado.dropna(subset=['Latitud', 'Longitud']).copy()
+    df_geo = df_procesado.copy()
+    df_geo['Latitud'] = pd.to_numeric(df_geo['Latitud'], errors='coerce')
+    df_geo['Longitud'] = pd.to_numeric(df_geo['Longitud'], errors='coerce')
+    df_geo = df_geo[
+        np.isfinite(df_geo['Latitud']) & np.isfinite(df_geo['Longitud'])
+        & df_geo['Latitud'].between(-90.0, 90.0)
+        & df_geo['Longitud'].between(-180.0, 180.0)
+    ].copy()
     if df_geo.empty:
         return b""
 
     if df_auditoria is not None and not df_auditoria.empty and 'Estatus_NOM127' not in df_geo.columns:
-        df_geo = df_geo.merge(df_auditoria[['Muestra', 'Estatus_NOM127', 'Parametros_Excedidos']], on='Muestra', how='left')
+        cols_aud = [c for c in ['Estatus_NOM127', 'Parametros_Excedidos'] if c in df_auditoria.columns]
+        if df_geo.index.isin(df_auditoria.index).all():
+            df_geo[cols_aud] = df_auditoria.reindex(df_geo.index)[cols_aud]
+        else:
+            claves_m = ['Muestra', 'Fecha'] if ('Fecha' in df_geo.columns and 'Fecha' in df_auditoria.columns) else ['Muestra']
+            aud_dedup = df_auditoria[claves_m + cols_aud].drop_duplicates(subset=claves_m, keep='first')
+            df_geo = df_geo.merge(aud_dedup, on=claves_m, how='left')
 
     rename_dbf = {
         'Muestra': 'MUESTRA',
@@ -1766,28 +1503,38 @@ def generar_shapefile_hidrogeoquimico(df_procesado, df_auditoria=None, nombre_ba
     cols_to_keep = [c for c in df_geo.columns if c in rename_dbf]
     df_dbf = df_geo[cols_to_keep].copy().rename(columns=rename_dbf)
 
-    for col in df_dbf.select_dtypes(include='object').columns:
-        df_dbf[col] = df_dbf[col].astype(str).str.slice(0, 250)
+    def _truncar_utf8_dbf(val, max_bytes=254):
+        if pd.isna(val):
+            return ""
+        s = str(val)
+        if s in ("nan", "None", "NaT", "<NA>"):
+            return ""
+        raw = s.encode("utf-8")
+        if len(raw) <= max_bytes:
+            return s
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+    for col in df_dbf.select_dtypes(include=['object', 'string']).columns:
+        df_dbf[col] = df_dbf[col].map(_truncar_utf8_dbf)
 
     geometrias = [Point(xy) for xy in zip(df_geo['Longitud'], df_geo['Latitud'])]
     gdf = gpd.GeoDataFrame(df_dbf, geometry=geometrias, crs="EPSG:4326")
 
     temp_dir = tempfile.mkdtemp()
-    shp_base = os.path.join(temp_dir, f"{nombre_base}")
-    shp_file = f"{shp_base}.shp"
-    gdf.to_file(shp_file, driver='ESRI Shapefile', encoding='utf-8')
-
     buf_zip = io.BytesIO()
-    with zipfile.ZipFile(buf_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for fname in os.listdir(temp_dir):
-            full_p = os.path.join(temp_dir, fname)
-            zf.write(full_p, arcname=fname)
+    try:
+        shp_base = os.path.join(temp_dir, f"{nombre_base}")
+        shp_file = f"{shp_base}.shp"
+        gdf.to_file(shp_file, driver='ESRI Shapefile', encoding='utf-8')
+
+        with zipfile.ZipFile(buf_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for fname in os.listdir(temp_dir):
+                full_p = os.path.join(temp_dir, fname)
+                zf.write(full_p, arcname=fname)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
     buf_zip.seek(0)
-    try:
-        shutil.rmtree(temp_dir)
-    except Exception:
-        pass
     return buf_zip.getvalue()
 
 
@@ -1796,23 +1543,25 @@ def generar_reporte_excel_hidrogeoquimico(df_procesado, df_auditoria=None, clave
     Genera un libro técnico Excel (.xlsx) estructurado en 5 hojas analíticas.
     """
     out = io.BytesIO()
+    df_proc_seguro = _sanear_df_excel(df_procesado)
+    df_aud_seguro = _sanear_df_excel(df_auditoria) if df_auditoria is not None else None
     with pd.ExcelWriter(out, engine='openpyxl') as writer:
-        if df_auditoria is not None and not df_auditoria.empty:
-            df_auditoria.to_excel(writer, sheet_name='Auditoria_NOM127', index=False)
-        df_procesado.to_excel(writer, sheet_name='Resultados_Completos', index=False)
+        if df_aud_seguro is not None and not df_aud_seguro.empty:
+            df_aud_seguro.to_excel(writer, sheet_name='Auditoria_NOM127', index=False)
+        df_proc_seguro.to_excel(writer, sheet_name='Resultados_Completos', index=False)
 
         cols_meq = ['Muestra', 'Tipo_Fuente', 'Apta_Piper', 'Iones_Faltantes', 'Facies_Piper', 'Cuadrante_Piper', 'CBE_pct', 'CBE_Calidad',
                     'Ca_meq_L', 'Mg_meq_L', 'Na_meq_L', 'K_meq_L', 'Suma_Cationes_meq',
                     'HCO3_meq_L', 'CO3_meq_L', 'Cl_meq_L', 'SO4_meq_L', 'NO3_meq_L', 'Suma_Aniones_meq']
-        c_meq_pres = [c for c in cols_meq if c in df_procesado.columns]
-        df_procesado[c_meq_pres].to_excel(writer, sheet_name='Concentraciones_meq_L', index=False)
+        c_meq_pres = [c for c in cols_meq if c in df_proc_seguro.columns]
+        df_proc_seguro[c_meq_pres].to_excel(writer, sheet_name='Concentraciones_meq_L', index=False)
 
         cols_riego = ['Muestra', 'Tipo_Fuente', 'CE_uS_cm', 'SDT_mg_L', 'RAS', 'Clasif_RAS', 'Pct_Na_Riego', 'CSR', 'Clasif_CSR']
-        c_r_pres = [c for c in cols_riego if c in df_procesado.columns]
-        df_procesado[c_r_pres].to_excel(writer, sheet_name='Aptitud_Riego_Agricola', index=False)
+        c_r_pres = [c for c in cols_riego if c in df_proc_seguro.columns]
+        df_proc_seguro[c_r_pres].to_excel(writer, sheet_name='Aptitud_Riego_Agricola', index=False)
 
         cols_geoq = ['Muestra', 'Tipo_Fuente', 'rNa_rCl', 'rCa_rSO4', 'rCaMg_rHCO3', 'rMg_rCa', 'Indice_Revelle', 'Clasif_Revelle', 'Gibbs_Cationes', 'Gibbs_Aniones']
-        c_g_pres = [c for c in cols_geoq if c in df_procesado.columns]
-        df_procesado[c_g_pres].to_excel(writer, sheet_name='Geoquimica_Relaciones', index=False)
+        c_g_pres = [c for c in cols_geoq if c in df_proc_seguro.columns]
+        df_proc_seguro[c_g_pres].to_excel(writer, sheet_name='Geoquimica_Relaciones', index=False)
 
     return out.getvalue()

@@ -11,3 +11,14 @@ __pycache__/
 # Archivos temporales del sistema
 .DS_Store
 Thumbs.db
+
+# Secretos y credenciales locales (NUNCA subir a GitHub)
+.streamlit/secrets.toml
+
+# Cachés y archivos temporales locales
+temp_balances_oficial/
+scratch/
+data/cache_dem/
+data/cache_geologia/
+data/scans/
+*.tmp

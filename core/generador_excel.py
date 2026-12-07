@@ -4,8 +4,11 @@ Generador de Excel para la Calculadora de Balance de Aguas Subterráneas.
 Incluye creación de Tablero (Dashboard) oficial con Tablas Nativas y hojas de datos crudos.
 """
 
-import pandas as pd
 import io
+import numpy as np
+import pandas as pd
+
+from utils.formatters import sanear_celda_excel, sanear_df_excel
 
 def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_eas, dvs_anualizado, fuente_b, anio_b, a_base, a_tope, rda, destino_salida=None, dnc_detalle=None, pme=5.0):
     retornar_bytes = False
@@ -79,17 +82,30 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
         v_b, v_etr, v_sh = get_val("Extracción / Bombeo (B)"), get_val("Evapotranspiración (ETR)"), get_val("Salidas Horizontales (Sh)")
         v_ssb = get_val("Salidas de Agua Salobre (Sas)") if "Salidas de Agua Salobre (Sas)" in valores else get_val("Salidas Subterráneas (Ssb)")
         v_dfb, v_dm = get_val("Descarga Flujo Base (Dfb)"), get_val("Descarga Manantiales (Dm)")
-        v_stot = get_val("DESCARGA TOTAL (S)")
         v_dnc = get_val("Descarga Natural Comprometida (DNC)")
         v_eas = get_val("Entradas de Agua Salobre (Eas)")
 
-        # Si Ri > 0 y v_rv representa la recarga vertical total del balance,
-        # se descuenta v_ri en la fila de Rv para que la sumatoria nativa de la tabla
-        # no duplique la recarga incidental y cumpla exactamente Rv = B + Sh + ETR ± ΔV(S) - Eh - Ri
-        v_rv_tabla = round(v_rv - v_ri, 1) if (v_ri > 0 and round(v_rv + v_rr + v_eh + v_eas, 1) == round(v_stot + dvs_anualizado, 1)) else v_rv
+        # Si Ri > 0 y v_rv representa la recarga vertical total del balance (R = Rr + Eh + Rv),
+        # se descuenta v_ri en la fila de Rv para que la sumatoria nativa de ENTRADAS
+        # no duplique la recarga incidental y totalice exactamente R = Rr + Eh + Rv.
+        v_rv_tabla = round(v_rv - v_ri, 1) if (v_ri > 0 and round(v_rv + v_rr + v_eh, 1) == round(v_rtot, 1)) else v_rv
 
-        usos_dict = dict(zip(df_usos['Tipo de Uso'].str.upper(), df_usos['Volumen [hm³/año]']))
-        def get_uso(nombre): return float(usos_dict.get(nombre, 0.0))
+        if df_usos is not None and not df_usos.empty and 'Tipo de Uso' in df_usos.columns and 'Volumen [hm³/año]' in df_usos.columns:
+            _vols_u = pd.to_numeric(df_usos['Volumen [hm³/año]'], errors='coerce').fillna(0.0)
+            usos_dict = dict(zip(df_usos['Tipo de Uso'].astype(str).str.upper(), _vols_u))
+        else:
+            usos_dict = {}
+
+        def get_uso(nombre):
+            try:
+                v_u = float(usos_dict.get(nombre, 0.0))
+                return v_u if pd.notna(v_u) else 0.0
+            except (ValueError, TypeError):
+                return 0.0
+
+        def _num_seguro(val):
+            v_num = pd.to_numeric(val, errors='coerce')
+            return float(v_num) if pd.notna(v_num) else np.nan
 
         # ==========================================
         # CINTA SUPERIOR (Filas 0 y 1)
@@ -105,7 +121,7 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
         if dnc_detalle and len(dnc_detalle) == 5:
             d_etr, d_sh, d_ssb, d_dfb, d_dm = dnc_detalle
             
-        con_sumatoria = d_etr + d_sh + d_ssb + d_dfb + d_dm
+        con_sumatoria = round(d_etr + d_sh + d_ssb + d_dfb + d_dm, 1)
 
         cinta = [
             ("ÁREA DEL ACUÍFERO (km²)", f_ribbon_blue, ""), 
@@ -180,9 +196,12 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
             
             # Helper para validar que la celda no esté vacía ni diga "None"
             def is_valid(v): return pd.notna(v) and str(v).strip() not in ["", "None", "nan", "<NA>"]
-            def fmt_num(v): 
-                try: val = float(v); return int(val) if val.is_integer() else val
-                except: return v
+            def fmt_num(v):
+                try:
+                    val = float(v)
+                    return int(val) if val.is_integer() else val
+                except (ValueError, TypeError):
+                    return v
 
             sup_ok = is_valid(lim_sup)
             inf_ok = is_valid(lim_inf)
@@ -200,16 +219,22 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
                 rango_txt = zona if zona not in ["None", "nan", ""] else "-"
             # -----------------------------------------------------
 
-            ws.write(r, 1, rango_txt, f_val_txt)
-            ws.write(r, 2, float(row.get('Prof. Media (PM) [m]', 0)) if not pd.isna(row.get('Prof. Media (PM) [m]')) else '', f_val_num1)
-            ws.write(r, 3, float(row.get('Área [km²]', 0)) if not pd.isna(row.get('Área [km²]')) else '', f_val_num1)
-            ws.write(r, 4, float(row.get('Lámina ETR [m]', 0)) if not pd.isna(row.get('Lámina ETR [m]')) else '', f_val_num4)
+            _pm_v = _num_seguro(row.get('Prof. Media (PM) [m]', np.nan))
+            _ar_e = _num_seguro(row.get('Área [km²]', np.nan))
+            _lam_v = _num_seguro(row.get('Lámina ETR [m]', np.nan))
+            _pct_e = _num_seguro(row.get('% ETR', np.nan))
+            _vol_e = _num_seguro(row.get('Volumen [hm³/año]', np.nan))
+
+            ws.write(r, 1, sanear_celda_excel(rango_txt), f_val_txt)
+            ws.write(r, 2, _pm_v if not pd.isna(_pm_v) else '', f_val_num1)
+            ws.write(r, 3, _ar_e if not pd.isna(_ar_e) else '', f_val_num1)
+            ws.write(r, 4, _lam_v if not pd.isna(_lam_v) else '', f_val_num4)
             
             # --- AQUÍ INYECTAMOS LA VARIABLE PME ---
             ws.write(r, 5, pme, f_val_num1) 
             
-            ws.write(r, 6, float(row.get('% ETR', 0)) if not pd.isna(row.get('% ETR')) else '', f_val_pct)
-            ws.write(r, 7, float(row.get('Volumen [hm³/año]', 0)) if not pd.isna(row.get('Volumen [hm³/año]')) else '', f_val_num1)
+            ws.write(r, 6, _pct_e if not pd.isna(_pct_e) else '', f_val_pct)
+            ws.write(r, 7, _vol_e if not pd.isna(_vol_e) else '', f_val_num1)
             r += 1
             
         ws.merge_range(r, 1, r, 6, 'Total', f_tot_flujos)
@@ -231,9 +256,12 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
             lim2 = row.get('Límite 2 [m]')
             
             def is_valid(v): return pd.notna(v) and str(v).strip() not in ["", "None", "nan", "<NA>"]
-            def fmt_num(v): 
-                try: val = float(v); return int(val) if val.is_integer() else val
-                except: return v
+            def fmt_num(v):
+                try:
+                    val = float(v)
+                    return int(val) if val.is_integer() else val
+                except (ValueError, TypeError):
+                    return v
 
             l1_ok = is_valid(lim1)
             l2_ok = is_valid(lim2)
@@ -249,15 +277,20 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
                 rango_dvs = zona if zona not in ["None", "nan", ""] else "-"
             # -----------------------------------------------------
 
-            ws.write(r_d, 10, rango_dvs, f_val_txt)
-            ws.write(r_d, 11, float(row.get('Evolución Media [m]', 0)) if not pd.isna(row.get('Evolución Media [m]')) else '', f_val_num1)
-            ws.write(r_d, 12, float(row.get('Área [km²]', 0)) if not pd.isna(row.get('Área [km²]')) else '', f_val_num1)
-            ws.write(r_d, 13, float(row.get('Sy', 0)) if not pd.isna(row.get('Sy')) else '', f_val_num4)
-            ws.write(r_d, 14, float(row.get('Volumen Parcial [hm³]', 0)) if not pd.isna(row.get('Volumen Parcial [hm³]')) else '', f_val_num1)
+            _ev_v = _num_seguro(row.get('Evolución Media [m]', np.nan))
+            _ar_v = _num_seguro(row.get('Área [km²]', np.nan))
+            _sy_v = _num_seguro(row.get('Sy', np.nan))
+            _vp_v = _num_seguro(row.get('Volumen Parcial [hm³]', np.nan))
+            ws.write(r_d, 10, sanear_celda_excel(rango_dvs), f_val_txt)
+            ws.write(r_d, 11, _ev_v if not pd.isna(_ev_v) else '', f_val_num1)
+            ws.write(r_d, 12, _ar_v if not pd.isna(_ar_v) else '', f_val_num1)
+            ws.write(r_d, 13, _sy_v if not pd.isna(_sy_v) else '', f_val_num4)
+            ws.write(r_d, 14, _vp_v if not pd.isna(_vp_v) else '', f_val_num1)
             r_d += 1
             
         ws.merge_range(r_d, 10, r_d, 13, 'TOTAL', f_tot_flujos)
-        ws.write(r_d, 14, df_dvs['Volumen Parcial [hm³]'].sum() if not df_dvs.empty else 0, f_tot_flujos_num)
+        _sum_dvs = float(pd.to_numeric(df_dvs['Volumen Parcial [hm³]'], errors='coerce').sum()) if (not df_dvs.empty and 'Volumen Parcial [hm³]' in df_dvs.columns) else 0.0
+        ws.write(r_d, 14, _sum_dvs, f_tot_flujos_num)
         ws.merge_range(r_d+1, 10, r_d+1, 13, 'Promedio anual', f_tot_flujos)
         ws.write(r_d+1, 14, dvs_anualizado, f_tot_flujos_num)
 
@@ -266,10 +299,10 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
         # ==========================================
         r_res = 13
         
-        ws.write(r_res-2, 16, 'Rv = B + Sh + ETR ± ΔV(S) - Eh - Ri', workbook.add_format({'bold': True, 'font_color': '#2F5597', 'font_size': 11}))
+        ws.write(r_res-2, 16, 'Rv = B + Sh + ETR + Ssb + Dfb + Dm + ΔV(S) - Eh - Eas - Rr', workbook.add_format({'bold': True, 'font_color': '#2F5597', 'font_size': 10}))
         
-        # 1. ENTRADAS (Medio 11)
-        data_entradas = [["Rv", v_rv_tabla], ["Rr", v_rr], ["Ri", v_ri], ["Eh", v_eh], ["Eas", v_eas]]
+        # 1. ENTRADAS (Medio 11): totaliza R = Rv + Rr + Eh (desglosando Ri sin duplicar)
+        data_entradas = [["Rv", v_rv_tabla], ["Rr", v_rr], ["Ri", v_ri], ["Eh", v_eh]]
         ws.add_table(r_res, 16, r_res + len(data_entradas) + 1, 17, {
             'data': data_entradas,
             'columns': [
@@ -333,19 +366,22 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
             
         r_e = r_eh + 2
         for _, row in df_eh.iterrows():
-            t = float(row.get('Transmisividad T [m²/s]', 0))
-            grad = float(row.get('Gradiente i', 0))
-            long_b = float(row.get('Longitud B [m]', 0))
+            t = _num_seguro(row.get('Transmisividad T [m²/s]', np.nan))
+            grad = _num_seguro(row.get('Gradiente i', np.nan))
+            long_b = _num_seguro(row.get('Longitud B [m]', np.nan))
+            ancho_v = _num_seguro(row.get('Ancho a [m]', np.nan))
+            h21_v = _num_seguro(row.get('h2-h1 [m]', np.nan))
+            vol_v = _num_seguro(row.get('Volumen [hm³/año]', np.nan))
             q_val = (t * grad * long_b) if not (pd.isna(t) or pd.isna(grad) or pd.isna(long_b)) else 0
 
-            ws.write(r_e, 1, str(row.get('Celda', '')), f_val_txt)
+            ws.write(r_e, 1, sanear_celda_excel(str(row.get('Celda', ''))), f_val_txt)
             ws.write(r_e, 2, long_b if not pd.isna(long_b) else '', f_val_num1)
-            ws.write(r_e, 3, float(row.get('Ancho a [m]', 0)) if not pd.isna(row.get('Ancho a [m]')) else '', f_val_num1)
-            ws.write(r_e, 4, float(row.get('h2-h1 [m]', 0)) if not pd.isna(row.get('h2-h1 [m]')) else '', f_val_num1)
+            ws.write(r_e, 3, ancho_v if not pd.isna(ancho_v) else '', f_val_num1)
+            ws.write(r_e, 4, h21_v if not pd.isna(h21_v) else '', f_val_num1)
             ws.write(r_e, 5, grad if not pd.isna(grad) else '', f_val_num4)
             ws.write(r_e, 6, t if not pd.isna(t) else '', f_val_num4)
             ws.write(r_e, 7, q_val, f_val_num4)
-            ws.write(r_e, 8, float(row.get('Volumen [hm³/año]', 0)) if not pd.isna(row.get('Volumen [hm³/año]')) else '', f_val_num1)
+            ws.write(r_e, 8, vol_v if not pd.isna(vol_v) else '', f_val_num1)
             r_e += 1
         ws.merge_range(r_e, 1, r_e, 7, 'TOTAL', f_tot_flujos)
         ws.write(r_e, 8, v_eh, f_tot_flujos_num)
@@ -368,19 +404,22 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
                 
             r_eas_fila = r_eas + 2
             for _, row in df_eas.iterrows():
-                t = float(row.get('Transmisividad T [m²/s]', 0))
-                grad = float(row.get('Gradiente i', 0))
-                long_b = float(row.get('Longitud B [m]', 0))
+                t = _num_seguro(row.get('Transmisividad T [m²/s]', np.nan))
+                grad = _num_seguro(row.get('Gradiente i', np.nan))
+                long_b = _num_seguro(row.get('Longitud B [m]', np.nan))
+                ancho_v = _num_seguro(row.get('Ancho a [m]', np.nan))
+                h21_v = _num_seguro(row.get('h2-h1 [m]', np.nan))
+                vol_v = _num_seguro(row.get('Volumen [hm³/año]', np.nan))
                 q_val = (t * grad * long_b) if not (pd.isna(t) or pd.isna(grad) or pd.isna(long_b)) else 0
 
-                ws.write(r_eas_fila, 1, str(row.get('Celda', '')), f_val_txt)
+                ws.write(r_eas_fila, 1, sanear_celda_excel(str(row.get('Celda', ''))), f_val_txt)
                 ws.write(r_eas_fila, 2, long_b if not pd.isna(long_b) else '', f_val_num1)
-                ws.write(r_eas_fila, 3, float(row.get('Ancho a [m]', 0)) if not pd.isna(row.get('Ancho a [m]')) else '', f_val_num1)
-                ws.write(r_eas_fila, 4, float(row.get('h2-h1 [m]', 0)) if not pd.isna(row.get('h2-h1 [m]')) else '', f_val_num1)
+                ws.write(r_eas_fila, 3, ancho_v if not pd.isna(ancho_v) else '', f_val_num1)
+                ws.write(r_eas_fila, 4, h21_v if not pd.isna(h21_v) else '', f_val_num1)
                 ws.write(r_eas_fila, 5, grad if not pd.isna(grad) else '', f_val_num4)
                 ws.write(r_eas_fila, 6, t if not pd.isna(t) else '', f_val_num4)
                 ws.write(r_eas_fila, 7, q_val, f_val_num4)
-                ws.write(r_eas_fila, 8, float(row.get('Volumen [hm³/año]', 0)) if not pd.isna(row.get('Volumen [hm³/año]')) else '', f_val_num1)
+                ws.write(r_eas_fila, 8, vol_v if not pd.isna(vol_v) else '', f_val_num1)
                 r_eas_fila += 1
             ws.merge_range(r_eas_fila, 1, r_eas_fila, 7, 'TOTAL', f_tot_flujos)
             ws.write(r_eas_fila, 8, v_eas, f_tot_flujos_num)
@@ -395,19 +434,22 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
             
         r_s = r_sh + 2
         for _, row in df_sh.iterrows():
-            t = float(row.get('Transmisividad T [m²/s]', 0))
-            grad = float(row.get('Gradiente i', 0))
-            long_b = float(row.get('Longitud B [m]', 0))
+            t = _num_seguro(row.get('Transmisividad T [m²/s]', np.nan))
+            grad = _num_seguro(row.get('Gradiente i', np.nan))
+            long_b = _num_seguro(row.get('Longitud B [m]', np.nan))
+            ancho_v = _num_seguro(row.get('Ancho a [m]', np.nan))
+            h21_v = _num_seguro(row.get('h2-h1 [m]', np.nan))
+            vol_v = _num_seguro(row.get('Volumen [hm³/año]', np.nan))
             q_val = (t * grad * long_b) if not (pd.isna(t) or pd.isna(grad) or pd.isna(long_b)) else 0
 
-            ws.write(r_s, 1, str(row.get('Celda', '')), f_val_txt)
+            ws.write(r_s, 1, sanear_celda_excel(str(row.get('Celda', ''))), f_val_txt)
             ws.write(r_s, 2, long_b if not pd.isna(long_b) else '', f_val_num1)
-            ws.write(r_s, 3, float(row.get('Ancho a [m]', 0)) if not pd.isna(row.get('Ancho a [m]')) else '', f_val_num1)
-            ws.write(r_s, 4, float(row.get('h2-h1 [m]', 0)) if not pd.isna(row.get('h2-h1 [m]')) else '', f_val_num1)
+            ws.write(r_s, 3, ancho_v if not pd.isna(ancho_v) else '', f_val_num1)
+            ws.write(r_s, 4, h21_v if not pd.isna(h21_v) else '', f_val_num1)
             ws.write(r_s, 5, grad if not pd.isna(grad) else '', f_val_num4)
             ws.write(r_s, 6, t if not pd.isna(t) else '', f_val_num4)
             ws.write(r_s, 7, q_val, f_val_num4)
-            ws.write(r_s, 8, float(row.get('Volumen [hm³/año]', 0)) if not pd.isna(row.get('Volumen [hm³/año]')) else '', f_val_num1)
+            ws.write(r_s, 8, vol_v if not pd.isna(vol_v) else '', f_val_num1)
             r_s += 1
         ws.merge_range(r_s, 1, r_s, 7, 'TOTAL', f_tot_flujos)
         ws.write(r_s, 8, v_sh, f_tot_flujos_num)
@@ -419,12 +461,13 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
         ws.write(r_b, 19, f'BOMBEO REPDA {anio_b}', f_txt_bold)
         
         data_bombeo = []
-        df_usos['Volumen [hm³/año]'] = pd.to_numeric(df_usos['Volumen [hm³/año]'], errors='coerce').fillna(0)
-        for _, row in df_usos.iterrows():
-            uso_val = float(row.get('Volumen [hm³/año]', 0))
-            if uso_val > 0:
-                pct = (uso_val / v_b * 100) if v_b > 0 else 0
-                data_bombeo.append([str(row.get('Tipo de Uso', '')), uso_val, pct])
+        if df_usos is not None and not df_usos.empty and 'Volumen [hm³/año]' in df_usos.columns:
+            vol_series = pd.to_numeric(df_usos['Volumen [hm³/año]'], errors='coerce').fillna(0.0)
+            for idx_u, row in df_usos.iterrows():
+                uso_val = float(vol_series.loc[idx_u])
+                if uso_val > 0:
+                    pct = (uso_val / v_b * 100) if v_b > 0 else 0
+                    data_bombeo.append([sanear_celda_excel(str(row.get('Tipo de Uso', ''))), uso_val, pct])
                 
         if not data_bombeo: data_bombeo = [["Sin Usos", 0.0, 0.0]]
             
@@ -451,16 +494,17 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
         f_tot_pct = workbook.add_format({'bg_color': '#BED7EE', 'font_color': '#244062', 'font_name': 'Noto Sans', 'font_size': 11, 'bold': True, 'border': 1, 'align': 'center', 'num_format': '0.00%'})
         f_met = workbook.add_format({'font_name': 'Noto Sans', 'font_size': 11, 'bold': True, 'font_color': '#1f497d', 'align': 'left'})
 
-        df_resumen.to_excel(writer, sheet_name='Resumen_Balance', index=False)
+        df_resumen_seg = sanear_df_excel(df_resumen)
+        df_resumen_seg.to_excel(writer, sheet_name='Resumen_Balance', index=False)
         ws_res = writer.sheets['Resumen_Balance']
         ws_res.set_column('A:A', 40, f_base); ws_res.set_column('B:B', 20, f_base)
-        for c, v in enumerate(df_resumen.columns.values): ws_res.write(0, c, v, f_cab)
-        for row_idx in range(1, len(df_resumen) + 1):
-            for c in range(len(df_resumen.columns)): ws_res.write(row_idx, c, df_resumen.iloc[row_idx - 1, c], f_bor)
+        for c, v in enumerate(df_resumen_seg.columns.values): ws_res.write(0, c, sanear_celda_excel(v), f_cab)
+        for row_idx in range(1, len(df_resumen_seg) + 1):
+            for c in range(len(df_resumen_seg.columns)): ws_res.write(row_idx, c, df_resumen_seg.iloc[row_idx - 1, c], f_bor)
 
         def formatear_hoja(df, sheet_name, is_dvs=False, is_usos=False):
             if df.empty: return
-            df = df.replace([float('inf'), float('-inf')], "").fillna("")
+            df = sanear_df_excel(df.replace([float('inf'), float('-inf')], "").fillna(""))
             inicio_fila_tabla = 2 if (is_dvs or is_usos) else 0
             
             if is_usos:
@@ -480,7 +524,7 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
                 ws_hoja.write(0, 0, f"Año Base: {a_base}", f_met); ws_hoja.write(0, 1, f"Año Tope: {a_tope}", f_met); ws_hoja.write(0, 2, f"RDA: {rda} años", f_met)
             else: ws_hoja.set_column(0, num_cols - 1, 22, f_base)
             
-            for col_num, value in enumerate(df.columns.values): ws_hoja.write(inicio_fila_tabla, col_num, value, f_cab)
+            for col_num, value in enumerate(df.columns.values): ws_hoja.write(inicio_fila_tabla, col_num, sanear_celda_excel(value), f_cab)
             for row in range(1, num_rows + 1):
                 fila_excel = inicio_fila_tabla + row
                 for col in range(num_cols):
@@ -491,22 +535,38 @@ def generar_excel_matriz(df_resumen, df_eh, df_usos, df_sh, df_etr, df_dvs, df_e
                 
             fila_total = inicio_fila_tabla + num_rows + 1 
             if is_usos:
+                vol_usos_tot = pd.to_numeric(df['Volumen [hm³/año]'], errors='coerce').sum()
                 ws_hoja.write(fila_total, 0, "Total", f_tot_tex)
-                ws_hoja.write(fila_total, 1, pd.to_numeric(df['Volumen [hm³/año]'], errors='coerce').sum(), f_tot_num)
-                ws_hoja.write(fila_total, 2, 1.0, f_tot_pct) 
+                ws_hoja.write(fila_total, 1, vol_usos_tot, f_tot_num)
+                ws_hoja.write(fila_total, 2, 1.0 if vol_usos_tot > 0 else 0.0, f_tot_pct)
             elif not is_dvs:
-                ws_hoja.merge_range(fila_total, 0, fila_total, num_cols - 2, "Total", f_tot_tex)
-                ws_hoja.write(fila_total, num_cols - 1, pd.to_numeric(df.iloc[:, -1], errors='coerce').sum(), f_tot_num)
+                if num_cols > 2:
+                    ws_hoja.merge_range(fila_total, 0, fila_total, num_cols - 2, "Total", f_tot_tex)
+                elif num_cols == 2:
+                    ws_hoja.write(fila_total, 0, "Total", f_tot_tex)
+                if num_cols >= 1:
+                    ws_hoja.write(fila_total, num_cols - 1, pd.to_numeric(df.iloc[:, -1], errors='coerce').sum(), f_tot_num)
             else:
-                if 'Límite 2 [m]' in df.columns:
-                    idx_l2, idx_area = df.columns.get_loc('Límite 2 [m]'), df.columns.get_loc('Área [km²]')
-                    idx_evm, idx_vol = df.columns.get_loc('Evolución Media [m]'), df.columns.get_loc('Volumen Parcial [hm³]')
-                    ws_hoja.merge_range(fila_total, 0, fila_total, idx_l2, "Total", f_tot_tex)
+                if 'Límite 2 [m]' in df.columns and 'Área [km²]' in df.columns and 'Volumen Parcial [hm³]' in df.columns:
+                    idx_l2 = df.columns.get_loc('Límite 2 [m]')
+                    idx_area = df.columns.get_loc('Área [km²]')
+                    idx_vol = df.columns.get_loc('Volumen Parcial [hm³]')
+                    if idx_l2 > 0:
+                        ws_hoja.merge_range(fila_total, 0, fila_total, idx_l2, "Total", f_tot_tex)
+                    else:
+                        ws_hoja.write(fila_total, 0, "Total", f_tot_tex)
                     ws_hoja.write(fila_total, idx_area, pd.to_numeric(df['Área [km²]'], errors='coerce').sum(), f_tot_num)
-                    ws_hoja.merge_range(fila_total, idx_area + 1, fila_total, idx_evm, "Total", f_tot_tex)
-                    ws_hoja.write(fila_total, idx_vol, pd.to_numeric(df.iloc[:, -1], errors='coerce').sum(), f_tot_num)
+                    if idx_area + 1 < idx_vol:
+                        if idx_vol - 1 > idx_area + 1:
+                            ws_hoja.merge_range(fila_total, idx_area + 1, fila_total, idx_vol - 1, "Total", f_tot_tex)
+                        else:
+                            ws_hoja.write(fila_total, idx_area + 1, "Total", f_tot_tex)
+                    ws_hoja.write(fila_total, idx_vol, pd.to_numeric(df['Volumen Parcial [hm³]'], errors='coerce').sum(), f_tot_num)
                     fila_prom = fila_total + 1
-                    ws_hoja.merge_range(fila_prom, 0, fila_prom, idx_vol - 1, "Promedio anual", f_tot_tex)
+                    if idx_vol > 1:
+                        ws_hoja.merge_range(fila_prom, 0, fila_prom, idx_vol - 1, "Promedio anual", f_tot_tex)
+                    else:
+                        ws_hoja.write(fila_prom, 0, "Promedio anual", f_tot_tex)
                     ws_hoja.write(fila_prom, idx_vol, dvs_anualizado, f_tot_num)
 
         formatear_hoja(df_eh, 'Entradas_Eh')

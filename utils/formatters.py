@@ -25,6 +25,26 @@ _MARCAS_MOJIBAKE = ("Ã", "Â", "â", "Å")
 _RE_ID_RUTA = re.compile(r"/d/([A-Za-z0-9_-]+)")
 _RE_ID_CARPETA = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _RE_ID_QUERY = re.compile(r"[?&]id=([A-Za-z0-9_-]+)")
+_RE_EXCEL_NUM_NEGATIVO = re.compile(r"^\s*-\d+(?:[.,]\d+)?\s*$")
+
+
+def sanear_celda_excel(valor):
+    """Neutraliza prefijos activos de fórmula (=, +, -, @, tab, CR) en Excel/CSV."""
+    if isinstance(valor, str) and valor and valor[0] in ("=", "+", "-", "@", "\t", "\r"):
+        if valor[0] == "-" and _RE_EXCEL_NUM_NEGATIVO.match(valor):
+            return valor
+        return "'" + valor
+    return valor
+
+
+def sanear_df_excel(df: pd.DataFrame) -> pd.DataFrame:
+    """Devuelve copia de DataFrame con cadenas neutralizadas contra inyección CWE-1236."""
+    if df is None or df.empty:
+        return df
+    df_out = df.copy()
+    for col in df_out.select_dtypes(include=["object", "string"]).columns:
+        df_out[col] = df_out[col].map(sanear_celda_excel)
+    return df_out
 
 
 def _es_nulo(valor) -> bool:

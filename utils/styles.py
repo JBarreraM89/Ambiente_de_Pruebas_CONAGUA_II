@@ -97,7 +97,8 @@ def inyectar_css_navegacion(imagen_b64=""):
         }}
         
         [data-testid="stSidebarUserContent"] {{ display: flex; flex-direction: column; min-height: 80vh; }}
-        div.element-container:has(.global-sidebar-footer) {{ order: 9999 !important; margin-top: auto !important; }}
+        div.element-container:has(.global-sidebar-footer),
+        div[data-testid="stElementContainer"]:has(.global-sidebar-footer) {{ order: 9999 !important; margin-top: auto !important; }}
 
         /* 📌 4. ETIQUETAS SELECCIONADAS (CHIPS): FONDO GUINDA, MÁS ALTAS Y CON TEXTO BLANCO */
         [data-testid="stSidebarUserContent"] [data-baseweb="tag"] {{
@@ -167,7 +168,7 @@ def inyectar_css_oficial():
             border-bottom: 3px solid #DDC9A3 !important;
             box-shadow: 0px 4px 10px rgba(0,0,0,0.05) !important;
             height: 4.5rem !important;
-            z-index: 99999 !important; 
+            z-index: 990 !important;
             display: block !important; 
         }
         
@@ -178,15 +179,23 @@ def inyectar_css_oficial():
             left: 50%;
             transform: translate(-50%, -50%);
             color: #691C32;
-            font-size: 26px;
+            font-size: clamp(15px, 1.55vw, 23px);
             font-weight: bold;
             font-family: 'Segoe UI', sans-serif;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: calc(100vw - 260px);
             pointer-events: none;
         }
 
-        @media (max-width: 991px) { 
-            [data-testid="stHeader"]::after { font-size: 16px; left: 60px; transform: translate(0, -50%); }
+        @media (max-width: 1180px) {
+            [data-testid="stHeader"]::after {
+                font-size: 16px;
+                left: 58px;
+                transform: translate(0, -50%);
+                max-width: calc(100vw - 140px);
+            }
         }
         
         /* 3. Estilos de Pestañas Interactivas */
@@ -221,13 +230,27 @@ def inyectar_css_oficial():
             box-shadow: 0 4px 8px rgba(105,28,50,0.3) !important;
         }
         
-        button[kind="secondary"], button[kind="tertiary"] {
-            color: #2980b9 !important; font-weight: 600 !important; padding: 0 !important; 
-            margin-top: 5px !important; margin-bottom: 15px !important; 
+        button[kind="secondary"] {
+            color: #691C32 !important;
+            font-weight: 600 !important;
+            background-color: #ffffff !important;
+            border: 1px solid #cbd5e1 !important;
+            border-radius: 6px !important;
+            transition: all 0.2s ease !important;
+        }
+        button[kind="secondary"]:hover {
+            color: #9F2241 !important;
+            background-color: #FDF4F6 !important;
+            border-color: #9F2241 !important;
+        }
+
+        button[kind="tertiary"] {
+            color: #2980b9 !important; font-weight: 600 !important; padding: 0 !important;
+            margin-top: 5px !important; margin-bottom: 10px !important;
             background-color: transparent !important; border: none !important; box-shadow: none !important;
-        } 
-        button[kind="secondary"]:hover, button[kind="tertiary"]:hover {
-            color: #9F2241 !important; text-decoration: underline !important; 
+        }
+        button[kind="tertiary"]:hover {
+            color: #9F2241 !important; text-decoration: underline !important;
             background-color: transparent !important; border: none !important;
         }
         
@@ -278,15 +301,15 @@ def inyectar_css_oficial():
         
         /* 7. Espaciado interno de los Expander (Controles de respiración) */
         [data-testid="stExpanderDetails"] {
-            padding-top: 1.5rem !important;
+            padding-top: 0.85rem !important;
         }
         
-        [data-testid="stExpanderDetails"] [data-testid="stMarkdownContainer"] p {
-            margin-bottom: 1.8rem !important;
+        [data-testid="stExpanderDetails"] > div [data-testid="stMarkdownContainer"] p {
+            margin-bottom: 0.7rem !important;
         }
         
-        [data-testid="stExpanderDetails"] ul {
-            margin-bottom: 1.8rem !important;
+        [data-testid="stExpanderDetails"] > div [data-testid="stMarkdownContainer"] ul {
+            margin-bottom: 0.7rem !important;
         }
     </style>
     """
