@@ -106,19 +106,42 @@ MAPLIBRE_PMTILES_RESOLVER_JS = """
         var u = String(rawUrl || '').trim();
         if (!u || /^https?:\\/\\//i.test(u)) return u;
         var baseOrigin = '';
+        var parentHref = '';
         try {
-            if (window.parent && window.parent.location && window.parent.location.origin && window.parent.location.origin !== 'null') {
-                baseOrigin = window.parent.location.origin;
+            if (window.parent && window.parent.location) {
+                if (window.parent.location.origin && window.parent.location.origin !== 'null') {
+                    baseOrigin = window.parent.location.origin;
+                }
+                if (window.parent.location.href && window.parent.location.href !== 'about:srcdoc') {
+                    parentHref = window.parent.location.href;
+                }
             }
         } catch (e) {}
         if (!baseOrigin && window.location && window.location.origin && window.location.origin !== 'null') {
             baseOrigin = window.location.origin;
         }
-        if (!baseOrigin && document.referrer) {
-            try { baseOrigin = new URL(document.referrer).origin; } catch (e) {}
+        if (!parentHref && document.referrer) {
+            parentHref = document.referrer;
+        }
+        if (!baseOrigin && parentHref) {
+            try { baseOrigin = new URL(parentHref).origin; } catch (e) {}
+        }
+        var prefix = '';
+        if (parentHref) {
+            try {
+                var pPath = new URL(parentHref).pathname || '';
+                var mCloud = pPath.match(/^(\\/~\\/\\+)(?:\\/|$)/);
+                if (mCloud) prefix = mCloud[1];
+            } catch (e) {}
         }
         var cleanPath = u.replace(/^\\.\\//, '/');
         if (!cleanPath.startsWith('/')) cleanPath = '/' + cleanPath;
+        if (!prefix && baseOrigin && /^https?:\\/\\/[^/]+\\.streamlit\\.app$/i.test(baseOrigin) && cleanPath.indexOf('/app/static/') === 0) {
+            prefix = '/~/+';
+        }
+        if (prefix && cleanPath.indexOf(prefix + '/') !== 0) {
+            cleanPath = prefix + cleanPath;
+        }
         return baseOrigin ? (baseOrigin.replace(/\\/$/, '') + cleanPath) : u;
     }
 """

@@ -127,6 +127,11 @@ def test_visores_5_6_7_guardias_fullscreen_y_geometria():
     assert "const getFrameEl = () => { try { return window.frameElement || null; }" in src_p5
     assert "if (ev.key === 'Escape' && cssFsActivo) aplicarCssFs(false);" in src_p5
 
+    from core.maplibre_builder import MAPLIBRE_PMTILES_RESOLVER_JS
+
+    assert "/~/+" in MAPLIBRE_PMTILES_RESOLVER_JS
+    assert "streamlit" in MAPLIBRE_PMTILES_RESOLVER_JS
+
     src_p7 = (DIRECTORIO_RAIZ / "pages" / "7_🧊_Modelo_Conceptual.py").read_text(encoding="utf-8")
     assert "{MAPLIBRE_FULLSCREEN_CTRL_JS}" in src_p7
     assert "const iconExpandSVG =" not in src_p7
